@@ -6,11 +6,12 @@
 
 class LoginScreen : public Screen {
 public:
-	explicit LoginScreen(Fonts &fonts);
+	LoginScreen(Fonts &fonts, Navigator &nav);
 	~LoginScreen() override;
 	void update(double dt, uint32_t pressed) override;
 	void draw(Renderer &r) override;
 
 private:
 	Fonts &fonts_;
+	Navigator &nav_;
 };

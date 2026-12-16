@@ -25,8 +25,6 @@ jobs:
           path: ffmpeg_ps4/install
           key: ffmpeg-ps4-${{ hashFiles('tools/build_ffmpeg_ps4.sh', 'tools/docker/Dockerfile') }}
 
-      # A release is named after its tag: v1.0.3 builds stremio-ps4-1.0.3.pkg
-      # and shows 1.0.3 in Settings, whatever VERSION says.
       - name: Cache HarfBuzz
         uses: actions/cache@v4
         with:
@@ -51,12 +49,6 @@ jobs:
         with:
           name: stremio-ps4
           path: build_ps4/stremio-ps4-*.pkg
-
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: build_ps4/stremio-ps4-*.pkg
 
   desktop:
     name: Desktop build and tests

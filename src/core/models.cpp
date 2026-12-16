@@ -83,14 +83,30 @@ bool prefix_ok(bool has_prefixes, const std::vector<std::string> &prefixes, cons
 
 std::vector<std::string> strings(const Json &arr) {
 	std::vector<std::string> out;
+	if (arr.is_string() && !arr.as_string().empty()) {
+		out.push_back(arr.as_string());
+		return out;
+	}
 	for (const Json &v : arr.elements()) {
-		if (v.is_string()) out.push_back(v.as_string());
+		if (v.is_string() && !v.as_string().empty()) out.push_back(v.as_string());
 	}
 	return out;
 }
 
 bool contains(const std::vector<std::string> &v, const std::string &s) {
 	return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+std::string to_lower_ascii(std::string s) {
+	for (char &c : s) c = (char)tolower((unsigned char)c);
+	return s;
+}
+
+bool name_matches(const std::string &entry, const std::string &query) {
+	if (entry.empty() || query.empty()) return false;
+	const std::string a = to_lower_ascii(entry);
+	const std::string b = to_lower_ascii(query);
+	return a == b || a.find(b) != std::string::npos;
 }
 
 } // namespace
@@ -149,14 +165,14 @@ std::vector<std::string> wide_artwork(const std::string &id, const std::string &
 	return urls;
 }
 
-std::vector<std::string> poster_artwork(const std::string &id, const std::string &poster) {
+// --- LibraryItem --------------------------------------------------------------
+
+std::vector<std::string> LibraryItem::poster_images() const {
 	std::vector<std::string> urls;
 	if (!poster.empty()) urls.push_back(poster);
 	if (id.compare(0, 2, "tt") == 0) urls.push_back(std::string(METAHUB) + "/poster/medium/" + id + "/img");
 	return urls;
 }
-
-// --- LibraryItem --------------------------------------------------------------
 
 LibraryItem LibraryItem::from_json(const Json &j) {
 	LibraryItem item;
@@ -165,6 +181,8 @@ LibraryItem LibraryItem::from_json(const Json &j) {
 	item.name = str(j["name"]);
 	item.type = str(j["type"]);
 	item.poster = str(j["poster"]);
+	item.rated = str(j["rated"]);
+	if (item.rated.empty()) item.rated = str(j["certification"]);
 	item.removed = j["removed"].as_bool();
 	item.temp = j["temp"].as_bool();
 	item.mtime = parse_time(j["_mtime"]);
@@ -180,6 +198,16 @@ LibraryItem LibraryItem::from_json(const Json &j) {
 	item.overall_time_watched = st["overallTimeWatched"].as_int();
 	item.times_watched = (int)st["timesWatched"].as_int();
 	item.flagged_watched = (int)st["flaggedWatched"].as_int();
+	if (st["watched_ids"].is_array()) {
+		for (const Json &w : st["watched_ids"].elements()) {
+			if (w.is_string() && !w.as_string().empty()) {
+				item.watched_videos.insert(w.as_string());
+			}
+		}
+	}
+	if (item.flagged_watched > 0 && !item.video_id.empty()) {
+		item.watched_videos.insert(item.video_id);
+	}
 	return item;
 }
 
@@ -197,7 +225,9 @@ LibraryItem LibraryItem::from_meta(const MetaItem &meta, int64_t now) {
 			.set("poster", meta.poster.empty() ? Json() : Json(meta.poster)).set("posterShape", "poster")
 			.set("removed", true).set("temp", true).set("_ctime", t).set("_mtime", t).set("state", state)
 			.set("behaviorHints", hints);
-	return from_json(d);
+	LibraryItem item = from_json(d);
+	item.rated = meta.rated;
+	return item;
 }
 
 Json LibraryItem::to_json() const {
@@ -211,6 +241,11 @@ Json LibraryItem::to_json() const {
 			.set("lastWatched", last_watched > 0 ? Json(format_time(last_watched)) : Json())
 			.set("timeWatched", time_watched).set("overallTimeWatched", overall_time_watched)
 			.set("timesWatched", times_watched).set("flaggedWatched", flagged_watched);
+	Json w_arr = Json::array();
+	for (const std::string &vid : watched_videos) {
+		if (!vid.empty()) w_arr.push(vid);
+	}
+	state.set("watched_ids", w_arr);
 	d.set("state", state);
 	return d;
 }
@@ -255,20 +290,179 @@ std::string LibraryItem::episode_label() const {
 MetaItem MetaItem::from_json(const Json &j) {
 	MetaItem m;
 	m.id = str(j["id"]);
+	if (m.id.empty()) m.id = str(j["imdb_id"]);
+	m.imdb_id = str(j["imdb_id"]);
+	if (m.imdb_id.empty() && m.id.compare(0, 2, "tt") == 0) m.imdb_id = m.id;
 	m.type = str(j["type"]);
 	m.name = str(j["name"]);
 	m.poster = str(j["poster"]);
+	if (m.poster.empty() && m.id.compare(0, 2, "tt") == 0) {
+		m.poster = std::string(METAHUB) + "/poster/medium/" + m.id + "/img";
+	}
 	m.background = str(j["background"]);
 	m.release_info = str(j["releaseInfo"]);
+	if (m.release_info.empty()) m.release_info = str(j["year"]);
+	m.status = str(j["status"]);
 	m.description = str(j["description"]);
 	m.default_video_id = str(j["behaviorHints"]["defaultVideoId"]);
+
+	// Trailer streams & links from Cinemeta / IMDb
+	for (const Json &t : j["trailerStreams"].elements()) {
+		if (t.is_object()) {
+			const std::string yt = str(t["ytId"]);
+			if (!yt.empty() && m.trailer_yt_id.empty()) m.trailer_yt_id = yt;
+			const std::string u = str(t["url"]);
+			if (!u.empty() && m.trailer_url.empty()) m.trailer_url = u;
+		}
+	}
+	for (const Json &t : j["trailers"].elements()) {
+		if (t.is_object()) {
+			const std::string src = str(t["source"]);
+			if (!src.empty() && m.trailer_yt_id.empty()) m.trailer_yt_id = src;
+		}
+	}
+	if (m.trailer_yt_id.empty()) m.trailer_yt_id = str(j["ytId"]);
+	if (m.trailer_url.empty()) m.trailer_url = str(j["trailer"]);
+	if (m.trailer_url.empty()) m.trailer_url = str(j["trailerUrl"]);
+	if (m.trailer_yt_id.empty() && !m.trailer_url.empty()) {
+		size_t vpos = m.trailer_url.find("v=");
+		if (vpos != std::string::npos && vpos + 2 < m.trailer_url.size()) {
+			std::string sub = m.trailer_url.substr(vpos + 2);
+			size_t amp = sub.find('&');
+			if (amp != std::string::npos) sub = sub.substr(0, amp);
+			m.trailer_yt_id = sub;
+		} else if (m.trailer_url.rfind("youtu.be/") != std::string::npos) {
+			size_t slash = m.trailer_url.rfind('/');
+			if (slash != std::string::npos && slash + 1 < m.trailer_url.size()) {
+				m.trailer_yt_id = m.trailer_url.substr(slash + 1);
+			}
+		}
+	}
+
+	// Ratings & extended metadata fields from Cinemeta / add-ons
+	m.imdb_rating = str(j["imdbRating"]);
+	if (m.imdb_rating == "N/A" || m.imdb_rating == "0" || m.imdb_rating == "0.0") m.imdb_rating.clear();
+	m.runtime = str(j["runtime"]);
+	if (m.runtime == "N/A") m.runtime.clear();
+	m.awards = str(j["awards"]);
+	if (m.awards == "N/A") m.awards.clear();
+	m.country = str(j["country"]);
+	if (m.country == "N/A") m.country.clear();
+	m.rated = str(j["Rated"]);
+	if (m.rated.empty()) m.rated = str(j["rated"]);
+	if (m.rated.empty()) m.rated = str(j["certification"]);
+	if (m.rated.empty()) m.rated = str(j["contentRating"]);
+	if (m.rated.empty()) m.rated = str(j["mpaaRating"]);
+
+	m.genres = strings(j["genres"]);
+	if (m.genres.empty()) m.genres = strings(j["genre"]);
+	m.cast = strings(j["cast"]);
+	m.directors = strings(j["director"]);
+	if (m.directors.empty()) m.directors = strings(j["directors"]);
+	m.producers = strings(j["producer"]);
+	if (m.producers.empty()) m.producers = strings(j["producers"]);
+	m.writers = strings(j["writer"]);
+	if (m.writers.empty()) m.writers = strings(j["writers"]);
+
+	auto normalize_photo_url = [](const std::string &raw) -> std::string {
+		if (raw.empty()) return "";
+		if (raw.compare(0, 4, "http") == 0) return raw;
+		if (raw[0] == '/') return "https://image.tmdb.org/t/p/w185" + raw;
+		return "";
+	};
+
+	auto merge_credit = [](std::vector<PersonCredit> &list, const std::string &name, const std::string &role,
+			const std::string &photo, size_t max_count = 16) {
+		if (name.empty()) return;
+		for (PersonCredit &pc : list) {
+			if (name_matches(pc.name, name)) {
+				if (pc.photo.empty() && !photo.empty()) pc.photo = photo;
+				if (!role.empty() && (pc.role.empty() || pc.role == "Cast" || pc.role == "Actor" || pc.role == "Director" || pc.role == "Producer" || pc.role == "Writer")) {
+					pc.role = role;
+				}
+				return;
+			}
+		}
+		if (list.size() < max_count) {
+			list.push_back({ name, role, photo });
+		}
+	};
+
+	// Parse extended TMDB / Cinemeta `credits_cast` and `credits_crew` if provided
+	for (const Json &c : j["credits_cast"].elements()) {
+		if (!c.is_object()) continue;
+		const std::string cname = str(c["name"]);
+		const std::string ch = str(c["character"]);
+		std::string photo = normalize_photo_url(str(c["profile_path"]));
+		if (photo.empty()) photo = normalize_photo_url(str(c["photo"]));
+		if (cname.empty()) continue;
+		if (!contains(m.cast, cname)) m.cast.push_back(cname);
+		merge_credit(m.cast_credits, cname, ch.empty() ? "Main Cast" : ch, photo, 10);
+	}
+	for (const Json &c : j["credits_crew"].elements()) {
+		if (!c.is_object()) continue;
+		const std::string cname = str(c["name"]);
+		const std::string dept = to_lower_ascii(str(c["department"]));
+		const std::string job = str(c["job"]);
+		const std::string job_l = to_lower_ascii(job);
+		std::string photo = normalize_photo_url(str(c["profile_path"]));
+		if (photo.empty()) photo = normalize_photo_url(str(c["photo"]));
+		if (cname.empty()) continue;
+		if (job_l.find("director") != std::string::npos || dept == "directing") {
+			if (!contains(m.directors, cname)) m.directors.push_back(cname);
+			merge_credit(m.director_credits, cname, job.empty() ? "Director" : job, photo, 8);
+		} else if (job_l.find("producer") != std::string::npos || dept == "production") {
+			if (!contains(m.producers, cname)) m.producers.push_back(cname);
+			merge_credit(m.producer_credits, cname, job.empty() ? "Producer" : job, photo, 8);
+		} else if (job_l.find("writer") != std::string::npos || job_l.find("screenplay") != std::string::npos ||
+				job_l.find("story") != std::string::npos || job_l.find("creator") != std::string::npos || dept == "writing") {
+			if (!contains(m.writers, cname)) m.writers.push_back(cname);
+			merge_credit(m.writer_credits, cname, job.empty() ? "Writer" : job, photo, 8);
+		}
+	}
+
+	// Also inspect Stremio v3 `links` array (Cast, Directors, Producers, Writers, Genres, imdb)
+	for (const Json &link : j["links"].elements()) {
+		if (!link.is_object()) continue;
+		const std::string cat = to_lower_ascii(str(link["category"]));
+		const std::string name = str(link["name"]);
+		if (name.empty()) continue;
+		if (cat == "imdb" && m.imdb_rating.empty()) {
+			m.imdb_rating = name;
+		} else if (cat == "cast" && !contains(m.cast, name)) {
+			m.cast.push_back(name);
+		} else if ((cat == "directors" || cat == "director") && !contains(m.directors, name)) {
+			m.directors.push_back(name);
+		} else if ((cat == "producers" || cat == "producer") && !contains(m.producers, name)) {
+			m.producers.push_back(name);
+		} else if ((cat == "writers" || cat == "writer") && !contains(m.writers, name)) {
+			m.writers.push_back(name);
+		} else if ((cat == "genres" || cat == "genre") && !contains(m.genres, name)) {
+			m.genres.push_back(name);
+		}
+	}
+
+	for (const std::string &d : m.directors) merge_credit(m.director_credits, d, "Director", "", 8);
+	for (const std::string &p : m.producers) merge_credit(m.producer_credits, p, "Producer", "", 8);
+	for (const std::string &w : m.writers) merge_credit(m.writer_credits, w, "Writer", "", 8);
+	for (const std::string &c : m.cast) merge_credit(m.cast_credits, c, "Main Cast", "", 10);
+
 	for (const Json &v : j["videos"].elements()) {
 		Video video;
 		video.id = str(v["id"]);
 		video.title = v.has("title") ? str(v["title"]) : str(v["name"]);
 		video.released = parse_time(v["released"]);
+		if (v["released"].is_string() && v["released"].as_string().size() >= 10) {
+			video.released_date = v["released"].as_string().substr(0, 10);
+		}
 		video.season = (int)v["season"].as_int();
 		video.episode = (int)(v.has("episode") ? v["episode"].as_int() : v["number"].as_int());
+		video.overview = v.has("overview") ? str(v["overview"]) : str(v["description"]);
+		video.thumbnail = str(v["thumbnail"]);
+		if (video.thumbnail.empty() && !m.imdb_id.empty() && video.season > 0 && video.episode > 0) {
+			video.thumbnail = "https://episodes.metahub.space/" + m.imdb_id + "/" +
+					std::to_string(video.season) + "/" + std::to_string(video.episode) + "/w780.jpg";
+		}
 		m.videos.push_back(video);
 	}
 	std::sort(m.videos.begin(), m.videos.end(), [](const Video &a, const Video &b) {
@@ -277,6 +471,137 @@ MetaItem MetaItem::from_json(const Json &j) {
 		return a.released < b.released;
 	});
 	return m;
+}
+
+bool MetaItem::is_ended_series(int64_t now_unix) const {
+	const std::string st = to_lower_ascii(status);
+	if (st == "ended" || st == "canceled" || st == "cancelled") {
+		return true;
+	}
+	int current_year = 2026;
+	if (now_unix > 0) {
+		const std::string iso = format_time(now_unix);
+		if (iso.size() >= 4) {
+			const int y = atoi(iso.substr(0, 4).c_str());
+			if (y >= 2026) current_year = y;
+		}
+	}
+	if (!release_info.empty()) {
+		std::vector<int> years;
+		size_t i = 0;
+		while (i + 4 <= release_info.size()) {
+			if (isdigit((unsigned char)release_info[i]) &&
+					isdigit((unsigned char)release_info[i + 1]) &&
+					isdigit((unsigned char)release_info[i + 2]) &&
+					isdigit((unsigned char)release_info[i + 3])) {
+				const int yr = atoi(release_info.substr(i, 4).c_str());
+				if (yr >= 1950 && yr <= 2100) years.push_back(yr);
+				i += 4;
+			} else {
+				i++;
+			}
+		}
+		// e.g. "2009–2023" or "2009-2023": two years where end_year < current_year
+		if (years.size() >= 2 && years.back() < current_year) {
+			return true;
+		}
+		// Single year with no trailing dash (e.g. "2022" instead of "2022–")
+		const bool has_dash = release_info.find('-') != std::string::npos ||
+				release_info.find("\xE2\x80\x93") != std::string::npos ||
+				release_info.find("\xE2\x80\x94") != std::string::npos;
+		if (years.size() == 1 && !has_dash && years[0] < current_year - 1) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void MetaItem::apply_ratings(const RatingsInfo &info) {
+	if (!info.imdb_rating.empty() && imdb_rating.empty()) imdb_rating = info.imdb_rating;
+	if (!info.rotten_tomatoes.empty()) rotten_tomatoes = info.rotten_tomatoes;
+	if (!info.metacritic.empty()) metacritic = info.metacritic;
+	if (!info.rated.empty()) rated = info.rated;
+	if (!info.runtime.empty() && runtime.empty()) runtime = info.runtime;
+	if (!info.awards.empty() && awards.empty()) awards = info.awards;
+	if (!info.box_office.empty() && box_office.empty()) box_office = info.box_office;
+	if (!info.trailer_url.empty()) trailer_url = info.trailer_url;
+	if (!info.full_plot.empty() && (description.empty() || description.size() < info.full_plot.size() || description.find("...") != std::string::npos)) {
+		description = info.full_plot;
+	}
+	for (const std::string &c : info.cast) {
+		if (!contains(cast, c)) cast.push_back(c);
+	}
+	for (const std::string &d : info.directors) {
+		if (!contains(directors, d)) directors.push_back(d);
+	}
+	for (const std::string &p : info.producers) {
+		if (!contains(producers, p)) producers.push_back(p);
+	}
+	for (const std::string &w : info.writers) {
+		if (!contains(writers, w)) writers.push_back(w);
+	}
+
+	auto merge_credits = [](std::vector<PersonCredit> &dst, const std::vector<PersonCredit> &src, size_t max_count) {
+		for (const PersonCredit &sc : src) {
+			if (sc.name.empty()) continue;
+			bool found = false;
+			for (PersonCredit &dc : dst) {
+				if (name_matches(dc.name, sc.name)) {
+					if (!sc.photo.empty()) dc.photo = sc.photo;
+					if (!sc.role.empty() && (dc.role.empty() || dc.role == "Main Cast" || dc.role == "Cast" || dc.role == "Director" || dc.role == "Producer" || dc.role == "Writer")) {
+						dc.role = sc.role;
+					}
+					found = true;
+					break;
+				}
+			}
+			if (!found && dst.size() < max_count) {
+				dst.push_back(sc);
+			}
+		}
+	};
+
+	merge_credits(director_credits, info.director_credits, 8);
+	merge_credits(producer_credits, info.producer_credits, 8);
+	merge_credits(writer_credits, info.writer_credits, 8);
+	merge_credits(cast_credits, info.cast_credits, 10);
+
+	for (const std::string &d : directors) merge_credits(director_credits, { { d, "Director", "" } }, 8);
+	for (const std::string &p : producers) merge_credits(producer_credits, { { p, "Producer", "" } }, 8);
+	for (const std::string &w : writers) merge_credits(writer_credits, { { w, "Writer", "" } }, 8);
+	for (const std::string &c : cast) merge_credits(cast_credits, { { c, "Main Cast", "" } }, 10);
+	if (cast_credits.size() > 10) cast_credits.resize(10);
+
+	if (!info.similar.empty()) {
+		similar = info.similar;
+	}
+}
+
+bool MetaItem::involves_person(const std::string &person_name) const {
+	for (const std::string &c : cast) if (name_matches(c, person_name)) return true;
+	for (const std::string &d : directors) if (name_matches(d, person_name)) return true;
+	for (const std::string &p : producers) if (name_matches(p, person_name)) return true;
+	for (const std::string &w : writers) if (name_matches(w, person_name)) return true;
+	return false;
+}
+
+std::string MetaItem::person_role(const std::string &person_name) const {
+	std::vector<std::string> roles;
+	for (const std::string &d : directors) {
+		if (name_matches(d, person_name)) { roles.push_back("Director"); break; }
+	}
+	for (const std::string &p : producers) {
+		if (name_matches(p, person_name)) { roles.push_back("Producer"); break; }
+	}
+	for (const std::string &w : writers) {
+		if (name_matches(w, person_name)) { roles.push_back("Writer"); break; }
+	}
+	for (const std::string &c : cast) {
+		if (name_matches(c, person_name)) { roles.push_back("Cast"); break; }
+	}
+	std::string out;
+	for (size_t i = 0; i < roles.size(); i++) out += (i ? " / " : "") + roles[i];
+	return out;
 }
 
 bool metas_from_response(const Json &result, std::vector<MetaItem> &out) {
@@ -309,14 +634,22 @@ bool Catalog::are_extra_names_supported(const std::vector<std::string> &names) c
 
 Addon Addon::from_json(const Json &d) {
 	Addon a;
+	a.raw = d;
 	a.transport_url = str(d["transportUrl"]);
-	const Json &m = d["manifest"];
+	const Json &m = d["manifest"].is_object() ? d["manifest"] : d;
 	a.id = str(m["id"]);
 	a.name = m.has("name") ? str(m["name"]) : a.id;
+	a.version = str(m["version"]);
+	a.description = str(m["description"]);
+	a.logo = str(m["logo"]);
 	a.types = strings(m["types"]);
 	a.has_id_prefixes = m["idPrefixes"].is_array();
 	a.id_prefixes = strings(m["idPrefixes"]);
 	a.resources = m["resources"];
+	a.is_protected = d["flags"]["protected"].as_bool() || a.id == "com.linvo.cinemeta";
+	a.is_official = d["flags"]["official"].as_bool() || a.id == "com.linvo.cinemeta";
+	a.configurable = m["behaviorHints"]["configurable"].as_bool();
+	a.configuration_required = m["behaviorHints"]["configurationRequired"].as_bool();
 	for (const Json &c : m["catalogs"].elements()) {
 		Catalog cat;
 		cat.type = str(c["type"]);
@@ -325,19 +658,60 @@ Addon Addon::from_json(const Json &d) {
 		if (c["extra"].is_array()) { // full form
 			for (const Json &e : c["extra"].elements()) {
 				if (!e["name"].is_string()) continue;
+				std::vector<std::string> opts = strings(e["options"]);
+				if (e["name"].as_string() == "genre" && opts.empty()) opts = strings(c["genres"]);
 				cat.extra.push_back({ e["name"].as_string(), e["isRequired"].as_bool(), (int)e["optionsLimit"].as_int(1),
-						strings(e["options"]) });
+						std::move(opts) });
 			}
 		} else { // legacy short form
 			const std::vector<std::string> required = strings(c["extraRequired"]);
-			// with the genres in their own field
 			for (const std::string &n : strings(c["extraSupported"])) {
-				cat.extra.push_back({ n, contains(required, n), 1, n == "genre" ? strings(c["genres"]) : std::vector<std::string>() });
+				std::vector<std::string> opts = n == "genre" ? strings(c["genres"]) : std::vector<std::string>();
+				cat.extra.push_back({ n, contains(required, n), 1, std::move(opts) });
 			}
 		}
 		a.catalogs.push_back(cat);
 	}
 	return a;
+}
+
+Json Addon::to_descriptor_json() const {
+	if (raw.is_object() && raw.has("transportUrl") && raw.has("manifest")) {
+		Json d = raw;
+		if (!d.has("flags") || !d["flags"].is_object()) {
+			Json flags = Json::object();
+			flags.set("official", is_official).set("protected", is_protected);
+			d.set("flags", flags);
+		}
+		return d;
+	}
+	Json d = Json::object();
+	d.set("transportUrl", transport_url);
+	d.set("transportName", "http");
+	if (raw.is_object()) {
+		d.set("manifest", raw);
+	} else {
+		Json m = Json::object();
+		m.set("id", id).set("name", name).set("version", version).set("description", description);
+		if (!logo.empty()) m.set("logo", logo);
+		d.set("manifest", m);
+	}
+	Json flags = Json::object();
+	flags.set("official", is_official).set("protected", is_protected);
+	d.set("flags", flags);
+	return d;
+}
+
+std::vector<std::string> Addon::resource_names() const {
+	std::vector<std::string> out;
+	if (!catalogs.empty()) out.push_back("catalog");
+	for (const Json &r : resources.elements()) {
+		std::string name;
+		if (r.is_string()) name = r.as_string();
+		else if (r.is_object()) name = str(r["name"]);
+		if (!name.empty() && !contains(out, name)) out.push_back(name);
+	}
+	return out;
 }
 
 bool Addon::catalog_resource_supports(const std::string &item_id, const std::string &item_type) const {
@@ -433,6 +807,8 @@ StreamItem StreamItem::from_json(const Json &j, const std::string &addon) {
 		s.url = j["url"].as_string();
 	} else if (j["ytId"].is_string()) {
 		s.source = YOUTUBE;
+		s.yt_id = j["ytId"].as_string();
+		s.url = "https://www.youtube.com/watch?v=" + s.yt_id;
 	} else if (j["infoHash"].is_string()) {
 		s.source = TORRENT;
 		uint8_t hash[20];
@@ -491,7 +867,30 @@ SubtitleItem SubtitleItem::from_json(const Json &j, const std::string &addon) {
 std::string StreamItem::playable_url() const {
 	if (source == URL && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)) return url;
 	if (source == TORRENT && !info_hash.empty()) return torrent::make_magnet(info_hash, file_idx, trackers);
+	if (source == YOUTUBE && !url.empty()) return url;
+	if (!yt_id.empty()) return "https://www.youtube.com/watch?v=" + yt_id;
 	return "";
+}
+
+StreamItem StreamItem::create_trailer_stream(const MetaItem &meta) {
+	StreamItem s;
+	s.source = URL;
+	s.name = "Official Trailer";
+	s.description = meta.name + " - Official HD Trailer";
+	s.addon_name = "Cinemeta Trailers";
+	const bool is_direct = !meta.trailer_url.empty() &&
+			meta.trailer_url.compare(0, 4, "http") == 0 &&
+			meta.trailer_url.find("youtube.com/") == std::string::npos &&
+			meta.trailer_url.find("youtu.be/") == std::string::npos;
+	if (is_direct) {
+		s.url = meta.trailer_url;
+	} else {
+		s.yt_id = meta.trailer_yt_id;
+		s.url = "https://www.youtube.com/watch?v=" + meta.trailer_yt_id;
+		const std::string imdb = !meta.imdb_id.empty() ? meta.imdb_id : (meta.id.compare(0, 2, "tt") == 0 ? meta.id : "");
+		if (!imdb.empty()) s.url += "&imdb=" + imdb;
+	}
+	return s;
 }
 
 std::string StreamItem::unsupported_reason() const {
@@ -502,4 +901,59 @@ std::string StreamItem::unsupported_reason() const {
 		case URL: return playable_url().empty() ? "Unsupported link" : "";
 		default: return "Unsupported stream type";
 	}
+}
+
+bool StreamItem::is_compatible() const {
+	if (addon_name == "Cinemeta Trailers" || name == "Official Trailer") {
+		return !url.empty() || !yt_id.empty();
+	}
+	if (source != URL && source != TORRENT) {
+		return false;
+	}
+	std::string lower = name + " " + description + " " + filename + " " + url;
+	for (auto &c : lower) c = tolower((unsigned char)c);
+	
+	// Filter out all 4K / 2160p / UHD / 8K / 3D / sample / trailer streams so they never waste time loading
+	// (.m3u8 HTTP HLS streams are allowed for Live TV & IPTV channels)
+	if (lower.find("2160p") != std::string::npos ||
+	    lower.find("2160i") != std::string::npos ||
+	    lower.find("4k") != std::string::npos ||
+	    lower.find("uhd") != std::string::npos ||
+	    lower.find("3840x") != std::string::npos ||
+	    lower.find("4096x") != std::string::npos ||
+	    lower.find("4320p") != std::string::npos ||
+	    lower.find(" 8k") != std::string::npos ||
+	    lower.find("rtmp://") != std::string::npos ||
+	    lower.find("rtsp://") != std::string::npos ||
+	    lower.find("sample") != std::string::npos ||
+	    lower.find("trailer") != std::string::npos ||
+	    lower.find("extras") != std::string::npos ||
+	    lower.find("featurette") != std::string::npos ||
+	    lower.find("hsbs") != std::string::npos ||
+	    lower.find("3d sbs") != std::string::npos ||
+	    lower.find(".3d.") != std::string::npos) {
+		return false;
+	}
+
+	// Filter out oversized (> 18 GB) unlabeled 4K / BluRay Remux files
+	if (video_size > (18ULL << 30)) {
+		return false;
+	}
+	
+	if (!filename.empty()) {
+		std::string fn = filename;
+		for (auto &c : fn) c = tolower((unsigned char)c);
+		if (fn.rfind(".rar") != std::string::npos ||
+		    fn.rfind(".zip") != std::string::npos ||
+		    fn.rfind(".7z") != std::string::npos ||
+		    fn.rfind(".iso") != std::string::npos ||
+		    fn.rfind(".exe") != std::string::npos ||
+		    fn.rfind(".txt") != std::string::npos ||
+		    fn.rfind(".nfo") != std::string::npos ||
+		    fn.rfind(".jpg") != std::string::npos ||
+		    fn.rfind(".png") != std::string::npos) {
+			return false;
+		}
+	}
+	return true;
 }

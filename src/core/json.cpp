@@ -115,9 +115,14 @@ struct Parser {
 		return fail("unterminated string");
 	}
 	bool value(Json &out) {
-		if (++depth > 200) {
+		if (depth >= 200) {
 			return fail("nesting too deep");
 		}
+		struct DepthGuard {
+			int &d;
+			explicit DepthGuard(int &d) : d(d) { d++; }
+			~DepthGuard() { d--; }
+		} dg(depth);
 		skip_ws();
 		if (i >= s.size()) {
 			return fail("unexpected end");
@@ -194,7 +199,6 @@ struct Parser {
 		} else {
 			ok = fail("unexpected character");
 		}
-		depth--;
 		return ok;
 	}
 };

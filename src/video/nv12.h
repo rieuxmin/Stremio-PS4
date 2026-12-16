@@ -171,6 +171,68 @@ void convert_rows(const Src &src, int w, int row0, int row1, bool bt709, bool fu
 	if (simd_w < w) scalar_columns(src, simd_w, w, row0, row1, coefficients(bt709, full_range, 8), out, out_w);
 }
 
+// Fast SSE2 2x2 box-filtered half-resolution downsampler (e.g. 4K 3840x2160 -> 1920x1080 RGBA).
+// Processes 8 output pixels (16x2 source luma pixels + 8x1 chroma samples) per SIMD step.
+template <class Src>
+void convert_rows_half(const Src &src, int out_w, int out_h, bool bt709, bool full_range, uint8_t *out, int stride_w = 0) {
+	if (stride_w <= 0) stride_w = out_w;
+	const Coefficients c = coefficients(bt709, full_range, 6);
+	const Coefficients cs = coefficients(bt709, full_range, 8);
+	const int simd_w = out_w & ~7;
+	const __m128i mask_low8 = _mm_set1_epi16(0x00FF);
+	const __m128i y_off = _mm_set1_epi16((short)c.y_offset), c128 = _mm_set1_epi16(128);
+	const __m128i ky = _mm_set1_epi16((short)c.ky), rv = _mm_set1_epi16((short)c.rv);
+	const __m128i gu = _mm_set1_epi16((short)c.gu), gv = _mm_set1_epi16((short)c.gv);
+	const __m128i bu = _mm_set1_epi16((short)c.bu), round = _mm_set1_epi16(32);
+	const __m128i a_ff = _mm_set1_epi8((char)0xFF);
+
+	for (int orow = 0; orow < out_h; orow++) {
+		const int srow = orow * 2;
+		uint8_t *oa = out + (size_t)orow * stride_w * 4;
+		for (int ocol = 0; ocol < simd_w; ocol += 8) {
+			const int scol = ocol * 2;
+			// 2x2 box filter on 16x2 luma samples -> 8 int16 luma values
+			const __m128i y_v = _mm_avg_epu8(src.luma16(srow, scol), src.luma16(srow + 1, scol));
+			const __m128i y_h = _mm_avg_epu8(y_v, _mm_srli_epi16(y_v, 8));
+			const __m128i y8 = _mm_and_si128(y_h, mask_low8);
+
+			__m128i u, v;
+			src.chroma8(srow, scol, u, v);
+			u = _mm_sub_epi16(u, c128);
+			v = _mm_sub_epi16(v, c128);
+
+			const __m128i rt = _mm_add_epi16(_mm_mullo_epi16(v, rv), round);
+			const __m128i gt = _mm_sub_epi16(round, _mm_add_epi16(_mm_mullo_epi16(u, gu), _mm_mullo_epi16(v, gv)));
+			const __m128i bt = _mm_add_epi16(_mm_mullo_epi16(u, bu), round);
+			const __m128i yl = _mm_mullo_epi16(_mm_sub_epi16(y8, y_off), ky);
+
+			const __m128i r16 = _mm_srai_epi16(_mm_adds_epi16(yl, rt), 6);
+			const __m128i g16 = _mm_srai_epi16(_mm_adds_epi16(yl, gt), 6);
+			const __m128i b16 = _mm_srai_epi16(_mm_adds_epi16(yl, bt), 6);
+
+			const __m128i r8 = _mm_packus_epi16(r16, r16);
+			const __m128i g8 = _mm_packus_epi16(g16, g16);
+			const __m128i b8 = _mm_packus_epi16(b16, b16);
+
+			const __m128i rg = _mm_unpacklo_epi8(r8, g8);
+			const __m128i ba = _mm_unpacklo_epi8(b8, a_ff);
+			_mm_storeu_si128((__m128i *)(oa + ocol * 4), _mm_unpacklo_epi16(rg, ba));
+			_mm_storeu_si128((__m128i *)(oa + ocol * 4 + 16), _mm_unpackhi_epi16(rg, ba));
+		}
+		for (int ocol = simd_w; ocol < out_w; ocol++) {
+			const int scol = ocol * 2;
+			const int l_avg = (src.luma(srow, scol) + src.luma(srow, scol + 1) + src.luma(srow + 1, scol) + src.luma(srow + 1, scol + 1) + 2) >> 2;
+			const int u = src.u_at(srow, scol) - 128, v = src.v_at(srow, scol) - 128;
+			const int l = cs.ky * (l_avg - cs.y_offset);
+			uint8_t *px = oa + ocol * 4;
+			px[0] = clamp8((l + cs.rv * v + 128) >> 8);
+			px[1] = clamp8((l - cs.gu * u - cs.gv * v + 128) >> 8);
+			px[2] = clamp8((l + cs.bu * u + 128) >> 8);
+			px[3] = 255;
+		}
+	}
+}
+
 // AvPlayer's NV12 (both planes share one pitch).
 inline void nv12_to_rgba(const uint8_t *y_plane, const uint8_t *uv_plane, size_t pitch, int w, int h, bool bt709,
 		bool full_range, uint8_t *out) {

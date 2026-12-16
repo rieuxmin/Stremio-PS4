@@ -2,13 +2,16 @@
 
 #include "../core/stremio.h"
 #include "../net/images.h"
+#include "../platform/platform.h"
+#include "components.h"
 #include "theme.h"
+#include "tab_bar.h"
 
 #include <cstring>
 
 using theme::S;
 
-LoginScreen::LoginScreen(Fonts &fonts) : fonts_(fonts) {
+LoginScreen::LoginScreen(Fonts &fonts, Navigator &nav) : fonts_(fonts), nav_(nav) {
 	stremio().start_link_login();
 }
 
@@ -16,7 +19,9 @@ LoginScreen::~LoginScreen() {
 	stremio().stop_link_login();
 }
 
-void LoginScreen::update(double, uint32_t) {}
+void LoginScreen::update(double, uint32_t pressed) {
+	if (pressed & platform::BUTTON_SQUARE) tabs::open(tabs::YOUTUBE, fonts_, nav_);
+}
 
 void LoginScreen::draw(Renderer &r) {
 	const LinkLogin &link = stremio().link();
@@ -27,7 +32,9 @@ void LoginScreen::draw(Renderer &r) {
 	const float qr = 396, pad = S(24);
 	const float panel = qr + 2 * pad;
 	const float panel_x = W - 240 - panel, panel_y = (H - panel) / 2;
-	r.rounded_rect(panel_x, panel_y, panel, panel, theme::radius_box(), rgb(0xFFFFFF));
+	ui::glass_panel(r, 180, panel_y - S(56), W - 360, panel + S(112),
+			theme::RADIUS_BOX, theme::BASE_200, 0.92f, theme::BASE_300);
+	r.rounded_rect(panel_x, panel_y, panel, panel, theme::RADIUS_BOX, rgb(0xFFFFFF));
 	const Texture &code = images::get(link.qr_url);
 	if (code.valid()) {
 		r.image_cover(code, panel_x + pad, panel_y + pad, qr, qr);
@@ -53,4 +60,6 @@ void LoginScreen::draw(Renderer &r) {
 	r.text(fonts_.page_header, shown.empty() ? "\xE2\x80\xA6" : shown, x, y, theme::BASE_CONTENT);
 	y += S(64);
 	r.text(fonts_.body, link.status, x, y, link.error ? theme::ERROR : theme::BASE_CONTENT_MUTED);
+	r.text(fonts_.body, "\xE2\x96\xA1  Open YouTube without a Stremio sign-in",
+			x, H - S(90), theme::PRIMARY);
 }

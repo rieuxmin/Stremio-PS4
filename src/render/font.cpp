@@ -1,11 +1,13 @@
 #include "font.h"
 
+#include "../core/i18n.h"
 #include "../platform/platform.h"
 #include "bidi.h"
 
 #include <hb.h>
 #include FT_MODULE_H
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,6 +111,16 @@ hb_face_t *shared_hb_face(const std::string &path) {
 FT_Library Font::library_ = nullptr;
 std::vector<std::string> Font::fallbacks_;
 
+bool is_east_asian_cp(uint32_t cp) {
+	return (cp >= 0x1100 && cp <= 0x11FF) ||
+			(cp >= 0x2E80 && cp <= 0x9FFF) ||
+			(cp >= 0xAC00 && cp <= 0xD7AF) ||
+			(cp >= 0xF900 && cp <= 0xFAFF) ||
+			(cp >= 0xFE30 && cp <= 0xFE4F) ||
+			(cp >= 0xFF00 && cp <= 0xFFEF) ||
+			(cp >= 0x20000 && cp <= 0x2FA1F);
+}
+
 // Which fallback has a character (index into fallbacks_, or -1). Coverage
 // doesn't depend on the size, so one face per file answers it for every
 // Font, which then opens only the fallbacks it really draws with.
@@ -118,14 +130,20 @@ int Font::fallback_for(uint32_t codepoint) {
 	auto it = cache.find(codepoint);
 	if (it != cache.end()) return it->second;
 	int found = -1;
+	const bool allow_cjk = is_east_asian_cp(codepoint);
 	for (size_t i = 0; i < fallbacks_.size() && found < 0; i++) {
-		if (probes.size() <= i) {
+		if (fallbacks_[i].find("CJK") != std::string::npos && !allow_cjk) {
+			if (probes.size() <= i) probes.push_back(nullptr);
+			continue;
+		}
+		if (probes.size() <= i || !probes[i]) {
+			if (probes.size() <= i) probes.resize(i + 1, nullptr);
 			FT_Face f = nullptr;
 			if (const FT_Error error = FT_New_Face(library_, fallbacks_[i].c_str(), 0, &f)) {
 				f = nullptr;
 				platform::log("font %s failed to load (FreeType error 0x%02x)", fallbacks_[i].c_str(), error);
 			}
-			probes.push_back(f);
+			probes[i] = f;
 		}
 		if (probes[i] && FT_Get_Char_Index(probes[i], codepoint) != 0) found = (int)i;
 	}
@@ -198,31 +216,27 @@ bool Font::load(const std::string &path, int pixel_size) {
 	return true;
 }
 
-// Empties the atlas. draw() re-adds what it needs, and quads already queued
-// are flushed before the upload.
-void Font::clear_atlas() {
-	const int rows = pen_y_ < ATLAS ? pen_y_ : ATLAS;
-	for (size_t i = 3; i < (size_t)rows * ATLAS * 4; i += 4) pixels_[i] = 0;
-	glyphs_.clear();
-	pen_x_ = pen_y_ = 1;
-	row_height_ = 0;
-	cleared_ = dirty_ = true;
-	generation_++;
-}
-
 void Font::set_size(int pixel_size) {
-	if (pixel_size == size_) return;
+	if (pixel_size <= 0 || pixel_size == size_) return;
 	size_ = pixel_size;
 	for (Face &f : faces_) {
 		if (f.ft) FT_Set_Pixel_Sizes(f.ft, 0, size_);
 		if (f.hb) hb_font_set_scale(f.hb, size_ * 64, size_ * 64);
 	}
+	const int rows = pen_y_ < ATLAS ? pen_y_ : ATLAS;
+	for (size_t i = 3; i < (size_t)rows * ATLAS * 4; i += 4) pixels_[i] = 0;
+	glyphs_.clear();
 	layouts_.clear();
 	wrapped_.clear();
-	clear_atlas();
+	pen_x_ = pen_y_ = 1;
+	row_height_ = 0;
+	cleared_ = true;
+	dirty_ = true;
+	generation_++;
 }
 
 FT_Face Font::face(int index) {
+	if (index < 0 || index >= (int)faces_.size()) return nullptr;
 	Face &f = faces_[index];
 	if (!f.opened) {
 		f.opened = true;
@@ -237,6 +251,7 @@ FT_Face Font::face(int index) {
 }
 
 hb_font_t *Font::hb_font(int index) {
+	if (index < 0 || index >= (int)faces_.size()) return nullptr;
 	Face &f = faces_[index];
 	if (!f.hb) {
 		hb_face_t *hb_face = shared_hb_face(f.path);
@@ -264,7 +279,7 @@ const Font::Glyph &Font::rasterise(uint32_t key, FT_Face ft, FT_UInt index) {
 	Glyph g{};
 	// Characters no font has (or .notdef) take no space, instead of drawing
 	// the font's empty box.
-	if (ft && index != 0 && FT_Load_Glyph(ft, index, FT_LOAD_RENDER) == 0) {
+	if (ft && index != 0 && FT_Load_Glyph(ft, index, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP) == 0) {
 		const FT_GlyphSlot slot = ft->glyph;
 		const FT_Bitmap &bm = slot->bitmap;
 		g.width = (int)bm.width;
@@ -272,28 +287,41 @@ const Font::Glyph &Font::rasterise(uint32_t key, FT_Face ft, FT_UInt index) {
 		g.left = slot->bitmap_left;
 		g.top = slot->bitmap_top;
 		g.advance = slot->advance.x / 64.0f;
-		if (pen_x_ + g.width + 1 >= ATLAS) { // next shelf
-			pen_x_ = 1;
-			pen_y_ += row_height_ + 1;
-			row_height_ = 0;
-		}
-		if (pen_y_ + g.height + 1 >= ATLAS && g.height + 2 < ATLAS) {
-			clear_atlas(); // full: start over
-		}
-		if (pen_y_ + g.height + 1 < ATLAS) {
-			for (int y = 0; y < g.height; y++) {
-				for (int x = 0; x < g.width; x++) {
-					pixels_[(((size_t)pen_y_ + y) * ATLAS + pen_x_ + x) * 4 + 3] = bm.buffer[y * bm.pitch + x];
-				}
+		if (g.width > 0 && g.height > 0 && bm.buffer && bm.pitch != 0 && g.width + 2 < ATLAS && g.height + 2 < ATLAS) {
+			if (pen_x_ + g.width + 1 >= ATLAS) { // next shelf
+				pen_x_ = 1;
+				pen_y_ += row_height_ + 1;
+				row_height_ = 0;
 			}
-			g.u0 = pen_x_ / (float)ATLAS;
-			g.v0 = pen_y_ / (float)ATLAS;
-			g.u1 = (pen_x_ + g.width) / (float)ATLAS;
-			g.v1 = (pen_y_ + g.height) / (float)ATLAS;
-			g.valid = true;
-			pen_x_ += g.width + 1;
-			row_height_ = row_height_ > g.height ? row_height_ : g.height;
-			dirty_ = true;
+			if (pen_y_ + g.height + 1 >= ATLAS) {
+				// Full: start over with an empty atlas. draw() re-adds what it
+				// needs, and quads already queued are flushed before the upload.
+				const int rows = pen_y_ < ATLAS ? pen_y_ : ATLAS;
+				for (size_t i = 3; i < (size_t)rows * ATLAS * 4; i += 4) pixels_[i] = 0;
+				glyphs_.clear();
+				pen_x_ = pen_y_ = 1;
+				row_height_ = 0;
+				cleared_ = true;
+				generation_++;
+			}
+			if (pen_y_ + g.height + 1 < ATLAS) {
+				const int abs_pitch = bm.pitch < 0 ? -bm.pitch : bm.pitch;
+				for (int y = 0; y < g.height; y++) {
+					const int src_row = bm.pitch >= 0 ? y : (g.height - 1 - y);
+					for (int x = 0; x < g.width; x++) {
+						pixels_[(((size_t)pen_y_ + y) * ATLAS + pen_x_ + x) * 4 + 3] =
+								bm.buffer[(size_t)src_row * (size_t)abs_pitch + x];
+					}
+				}
+				g.u0 = pen_x_ / (float)ATLAS;
+				g.v0 = pen_y_ / (float)ATLAS;
+				g.u1 = (pen_x_ + g.width) / (float)ATLAS;
+				g.v1 = (pen_y_ + g.height) / (float)ATLAS;
+				g.valid = true;
+				pen_x_ += g.width + 1;
+				row_height_ = row_height_ > g.height ? row_height_ : g.height;
+				dirty_ = true;
+			}
 		}
 	}
 	return glyphs_.emplace(key, g).first->second;
@@ -317,7 +345,7 @@ const Font::Glyph &Font::glyph_key(uint32_t key) {
 }
 
 void Font::upload_pending(Renderer &r) {
-	if (!dirty_) {
+	if (!dirty_ || !atlas_.valid()) {
 		return;
 	}
 	// Quads queued with the old atlas contents are drawn first.
@@ -385,6 +413,7 @@ void Font::shape(const std::string &utf8, Layout &out) {
 		runs.back().length++;
 	}
 	static hb_buffer_t *buffer = hb_buffer_create();
+	if (!buffer) return;
 	float pen = 0;
 	for (int index : bidi::visual_order(run_levels)) {
 		const Run &run = runs[index];
@@ -418,7 +447,19 @@ const Font::Layout &Font::layout(const std::string &utf8) {
 	return l;
 }
 
-float Font::measure(const std::string &utf8) {
+namespace {
+thread_local int tl_in_font = 0;
+struct FontTranslateGuard {
+	bool root;
+	FontTranslateGuard() : root(tl_in_font == 0) { tl_in_font++; }
+	~FontTranslateGuard() { tl_in_font--; }
+};
+} // namespace
+
+float Font::measure(const std::string &raw_utf8) {
+	FontTranslateGuard guard;
+	const std::string translated = (guard.root && i18n::current_language_index() != 0) ? i18n::translate_text(raw_utf8) : std::string();
+	const std::string &utf8 = translated.empty() ? raw_utf8 : translated;
 	if (!simple(utf8)) {
 		return layout(utf8).width;
 	}
@@ -429,7 +470,10 @@ float Font::measure(const std::string &utf8) {
 	return w;
 }
 
-std::string Font::ellipsize(const std::string &utf8, float max_width) {
+std::string Font::ellipsize(const std::string &raw_utf8, float max_width) {
+	FontTranslateGuard guard;
+	const std::string translated = (guard.root && i18n::current_language_index() != 0) ? i18n::translate_text(raw_utf8) : std::string();
+	const std::string &utf8 = translated.empty() ? raw_utf8 : translated;
 	if (measure(utf8) <= max_width) {
 		return utf8;
 	}
@@ -469,7 +513,10 @@ std::string Font::ellipsize(const std::string &utf8, float max_width) {
 	return utf8.substr(0, cut) + dots;
 }
 
-std::vector<std::string> Font::wrap(const std::string &utf8, float max_width, int max_lines) {
+std::vector<std::string> Font::wrap(const std::string &raw_utf8, float max_width, int max_lines) {
+	FontTranslateGuard guard;
+	const std::string translated = (guard.root && i18n::current_language_index() != 0) ? i18n::translate_text(raw_utf8) : std::string();
+	const std::string &utf8 = translated.empty() ? raw_utf8 : translated;
 	for (const Wrapped &w : wrapped_) {
 		if (w.width == max_width && w.max_lines == max_lines && w.text == utf8) return w.lines;
 	}
@@ -527,7 +574,36 @@ std::vector<std::string> Font::wrap_lines(const std::string &utf8, float max_wid
 	return lines;
 }
 
-float Font::draw(Renderer &r, const std::string &utf8, float x, float baseline, const Color &c) {
+float Font::draw(Renderer &r, const std::string &raw_utf8, float x, float baseline, const Color &c) {
+	FontTranslateGuard guard;
+	const std::string translated = (guard.root && i18n::current_language_index() != 0) ? i18n::translate_text(raw_utf8) : std::string();
+	const std::string &utf8 = translated.empty() ? raw_utf8 : translated;
+
+	// Snap to integer pixel coordinates so 1:1 FreeType bitmaps never blur across half-pixels
+	x = std::floor(x + 0.5f);
+	baseline = std::floor(baseline + 0.5f);
+
+	// Draw a dark shadow/outline only on bright foreground text so dark text on bright pills
+	// (e.g. ACCENT_CONTENT / PRIMARY_CONTENT air-date badges) never gets a black halo.
+	// Small UI text uses a crisp 1px drop shadow instead of a 5-way surround outline so tight
+	// characters/digits never merge into a black highlight block.
+	const float luma = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+	const bool draw_border = (luma > 0.30f) && (c.a > 0.15f);
+	const Color border_col{ 0.0f, 0.0f, 0.0f, c.a >= 0.55f ? 1.0f : c.a };
+	const Color fg_col{ c.r, c.g, c.b, c.a >= 0.58f ? 1.0f : c.a };
+	static const float OFFSETS_SMALL[1][2] = {
+		{  1.0f,  1.0f }
+	};
+	static const float OFFSETS_MEDIUM[3][2] = {
+		{  1.0f,  0.0f }, {  0.0f,  1.0f }, {  1.0f,  1.0f }
+	};
+	static const float OFFSETS_LARGE[8][2] = {
+		{ -1.0f, -1.0f }, {  1.0f, -1.0f }, { -1.0f,  1.0f }, {  1.0f,  1.0f },
+		{  0.0f, -1.5f }, {  0.0f,  1.5f }, { -1.5f,  0.0f }, {  2.0f,  2.0f }
+	};
+	const float (*offsets)[2] = size_ >= 34 ? OFFSETS_LARGE : (size_ >= 26 ? OFFSETS_MEDIUM : OFFSETS_SMALL);
+	const int offset_count = size_ >= 34 ? 8 : (size_ >= 26 ? 3 : 1);
+
 	if (!simple(utf8)) {
 		const Layout &l = layout(utf8);
 		// Every glyph in the atlas before drawing any of them (again if the
@@ -538,11 +614,27 @@ float Font::draw(Renderer &r, const std::string &utf8, float x, float baseline, 
 			if (generation == generation_) break;
 		}
 		upload_pending(r);
+		if (draw_border) {
+			for (int k = 0; k < offset_count; k++) {
+				const float ox = offsets[k][0], oy = offsets[k][1];
+				for (const Placed &p : l.glyphs) {
+					const Glyph &g = glyph_key(p.key);
+					if (g.valid && g.width > 0) {
+						const float gx = std::floor(x + p.x + g.left + 0.5f) + ox;
+						const float gy = std::floor(baseline + p.y - g.top + 0.5f) + oy;
+						r.mask_quad(atlas_.id, gx, gy, (float)g.width, (float)g.height, g.u0,
+								g.v0, g.u1, g.v1, border_col);
+					}
+				}
+			}
+		}
 		for (const Placed &p : l.glyphs) {
 			const Glyph &g = glyph_key(p.key);
 			if (g.valid && g.width > 0) {
-				r.mask_quad(atlas_.id, x + p.x + g.left, baseline + p.y - g.top, (float)g.width, (float)g.height, g.u0,
-						g.v0, g.u1, g.v1, c);
+				const float gx = std::floor(x + p.x + g.left + 0.5f);
+				const float gy = std::floor(baseline + p.y - g.top + 0.5f);
+				r.mask_quad(atlas_.id, gx, gy, (float)g.width, (float)g.height, g.u0,
+						g.v0, g.u1, g.v1, fg_col);
 			}
 		}
 		return l.width;
@@ -556,11 +648,28 @@ float Font::draw(Renderer &r, const std::string &utf8, float x, float baseline, 
 		if (generation == generation_) break;
 	}
 	upload_pending(r);
+	if (draw_border) {
+		for (int k = 0; k < offset_count; k++) {
+			const float ox = offsets[k][0], oy = offsets[k][1];
+			float bpen = x;
+			for (size_t i = 0; i < utf8.size();) {
+				const Glyph &g = glyph(next_codepoint(utf8, i));
+				if (g.valid && g.width > 0) {
+					const float gx = std::floor(bpen + g.left + 0.5f) + ox;
+					const float gy = std::floor(baseline - g.top + 0.5f) + oy;
+					r.mask_quad(atlas_.id, gx, gy, (float)g.width, (float)g.height, g.u0, g.v0, g.u1, g.v1, border_col);
+				}
+				bpen += g.advance;
+			}
+		}
+	}
 	float pen = x;
 	for (size_t i = 0; i < utf8.size();) {
 		const Glyph &g = glyph(next_codepoint(utf8, i));
 		if (g.valid && g.width > 0) {
-			r.mask_quad(atlas_.id, pen + g.left, baseline - g.top, (float)g.width, (float)g.height, g.u0, g.v0, g.u1, g.v1, c);
+			const float gx = std::floor(pen + g.left + 0.5f);
+			const float gy = std::floor(baseline - g.top + 0.5f);
+			r.mask_quad(atlas_.id, gx, gy, (float)g.width, (float)g.height, g.u0, g.v0, g.u1, g.v1, fg_col);
 		}
 		pen += g.advance;
 	}

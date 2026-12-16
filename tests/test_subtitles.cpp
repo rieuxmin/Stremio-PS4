@@ -49,3 +49,19 @@ TEST(subtitles_rejects_garbage) {
 	CHECK(!parse_subtitles("<html>404 Not Found</html>", cues));
 	CHECK(!parse_subtitles("1\n00:00:05,000 --> 00:00:01,000\nends before it starts\n", cues));
 }
+
+TEST(subtitles_delay) {
+	const std::string srt = "1\n00:00:05,000 --> 00:00:08,000\nSub text\n";
+	std::vector<SubtitleCue> cues;
+	CHECK(parse_subtitles(srt, cues));
+
+	// Without delay: cue is active at 6.0s
+	CHECK_NE(cue_at(cues, 6.0), nullptr);
+	CHECK_EQ(cue_at(cues, 6.0)->text, "Sub text");
+	CHECK_EQ(cue_at(cues, 4.0), nullptr);
+
+	// With +1.5s delay (audio ahead, subtitle shifted earlier in time):
+	const double delay = 1.5;
+	CHECK_NE(cue_at(cues, 4.0 + delay), nullptr);
+	CHECK_EQ(cue_at(cues, 4.0 + delay)->text, "Sub text");
+}

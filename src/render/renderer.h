@@ -50,10 +50,10 @@ public:
 
 	void rect(float x, float y, float w, float h, const Color &c);
 	void rounded_rect(float x, float y, float w, float h, float radius, const Color &c);
+	// Full picture stretched to the box (no aspect crop; used for video frames).
+	void image(const Texture &t, float x, float y, float w, float h, float alpha = 1.0f);
 	// Image scaled to cover the box (cropped, like "keep aspect covered").
 	void image_cover(const Texture &t, float x, float y, float w, float h, float alpha = 1.0f);
-	// The whole image stretched to the box (the video, in its aspect ratio modes).
-	void image_stretch(const Texture &t, float x, float y, float w, float h);
 	// Rounds an image's corners by drawing `background`-coloured caps over
 	// them (works on solid backgrounds, which is all the UI uses).
 	void round_corners(float x, float y, float w, float h, float radius, const Color &background);
@@ -64,8 +64,12 @@ public:
 
 	// Transform applied to everything drawn until pop(): uniform scale about
 	// a point (focus animation), plus a global opacity multiplier.
-	void push(float cx, float cy, float scale, float opacity);
+	void push(float cx, float cy, float scale, float opacity, float mask_cutoff = 0.0f);
 	void pop();
+
+	// Clip a top-level logical rectangle until end_clip(). No nested clips.
+	void begin_clip(float x, float y, float w, float h);
+	void end_clip();
 
 	int draw_calls() const { return last_draw_calls_; }
 
@@ -84,10 +88,12 @@ private:
 	struct Program {
 		GLuint id = 0;
 		GLint m_matrix = -1, vp_matrix = -1, fill_color = -1, texture = -1, alpha = -1;
+		GLint pos_loc = 0, tex_loc = 1;
 	};
 	enum Kind { SOLID, IMAGE, MASK };
 	struct Transform {
 		float cx, cy, scale, opacity;
+		float mask_cutoff;
 	};
 
 	bool load(Program &p, const char *fragment);
@@ -111,4 +117,6 @@ private:
 	std::map<uint32_t, Texture> ramps_; // fade textures by colour
 	int draw_calls_ = 0;
 	int last_draw_calls_ = 0;
+	bool raw_coords_ = false;
+	float vp_x_ = 0, vp_y_ = 0, vp_w_ = 1920, vp_h_ = 1080;
 };

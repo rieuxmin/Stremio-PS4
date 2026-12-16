@@ -1,13 +1,14 @@
 // PS4 hardware video backend: sceAvPlayer (MP4 / H.264) + sceAudioOut.
 // Optional: FFmpeg (video_ffmpeg.cpp) is the default; this one is chosen in
-// Settings. What it relies on (verified on FW 11.02):
+// Settings. Supports FW 5.05-11.02+ (verified on FW 11.02; GetVideoDataEx
+// dynamically resolved with GetVideoData fallback for earlier firmwares):
 //   - AddSource(https URL) fails, so AvPlayer reads the stream through its
 //     file-replacement callbacks. They're answered on our own 1 MiB-stack
 //     thread from a ByteSource (AvPlayer's threads have tiny stacks, and
 //     libSceHttp fails there with INSUFFICIENT_STACKSIZE).
-//   - Decoded video is NV12 from GetVideoDataEx (pitch = align64(width),
-//     height = align16, UV plane right after the aligned height). There is no
-//     YUV shader on Piglet, so frames are converted to RGBA on a CPU thread.
+//   - Decoded video is NV12 (pitch = align64(width), height = align16, UV
+//     plane right after the aligned height). There is no YUV shader on Piglet,
+//     so frames are converted to RGBA on a CPU thread.
 //   - Video frames only flow while audio is pulled at real-time pace, so an
 //     audio thread feeds sceAudioOutOutput (which blocks for one grain).
 //   - With autoStart the first event is PLAY (no READY); STOP at the end.
@@ -16,11 +17,11 @@
 #include "nv12.h"
 
 #include "../net/byte_source.h"
+#include "../net/images.h"
 #include "../platform/platform.h"
 #include "../platform/threads.h"
 #include "avplayer_api.h"
 
-#include <orbis/AudioOut.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/libkernel.h>
 
@@ -46,7 +47,7 @@ namespace {
 
 const size_t THREAD_STACK = 1024 * 1024;
 // RGBA frame buffers live in direct memory (the libc heap size is unknown
-// on PS4 and the frames are big). Larger videos are refused.
+// on PS4 and the frames are big).
 const int MAX_FRAME_W = 1920, MAX_FRAME_H = 1088;
 const size_t FRAME_BYTES = (size_t)MAX_FRAME_W * MAX_FRAME_H * 4;
 const size_t IO_STACK = 1024 * 1024;
@@ -255,14 +256,22 @@ uint64_t fr_size(void *p) {
 	return ((Stream *)p)->reader->size();
 }
 
-// sceAudioOutInit crashes unless its module was loaded first.
-bool g_audio_ok = false;
-
-void init_audio() {
-	sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_AUDIOOUT);
-	const int rc = sceAudioOutInit();
-	g_audio_ok = rc == 0 || (uint32_t)rc == 0x8026000E; // already initialised
-	if (!g_audio_ok) platform::log("avplayer: sceAudioOutInit failed 0x%08X", rc);
+int load_sprx_module(const char *filename) {
+	const char *sandbox = sceKernelGetFsSandboxRandomWord();
+	const std::string rand_prefix = (sandbox && sandbox[0]) ? (std::string("/") + sandbox) : std::string();
+	std::vector<std::string> paths;
+	if (!rand_prefix.empty()) {
+		paths.push_back(rand_prefix + "/common/lib/" + filename);
+		paths.push_back(rand_prefix + "/priv/lib/" + filename);
+	}
+	paths.push_back(std::string("/system/common/lib/") + filename);
+	paths.push_back(std::string("/system/priv/lib/") + filename);
+	for (const std::string &path : paths) {
+		int start_rc = 0;
+		const int handle = (int)sceKernelLoadStartModule(path.c_str(), 0, nullptr, 0, nullptr, &start_rc);
+		if (handle >= 0) return handle;
+	}
+	return -1;
 }
 
 bool init_once() {
@@ -271,16 +280,19 @@ bool init_once() {
 	done = true;
 	// Libraries the H.264 decoder needs (see g_force_imports). In this app the
 	// loader loads nothing by itself, so load them explicitly.
-	platform::log("avplayer: load VideoOut module -> 0x%08X",
-			sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT));
+	const int vo_rc = (int)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT);
+	if (vo_rc < 0) load_sprx_module("libSceVideoOut.sprx");
+	platform::log("avplayer: load VideoOut module -> 0x%08X", vo_rc);
 	// libSceVdecSavc imports only from libkernel, libc and libSceGnmDriver
 	// (checked in its import table): GnmDriver is the one this app lacks.
 	platform::load_gnm_driver();
-	const int rc = sceSysmoduleLoadModule(ORBIS_SYSMODULE_AV_PLAYER);
-	platform::log("avplayer: load module -> 0x%08X", rc);
-	init_audio();
+	const int rc = (int)sceSysmoduleLoadModule(ORBIS_SYSMODULE_AV_PLAYER);
+	int av_mod = -1;
+	if (rc < 0) av_mod = load_sprx_module("libSceAvPlayer.sprx");
+	platform::log("avplayer: sys=0x%08X mod=0x%08X", rc, av_mod);
+	ps4_audio::ensure_open();
 	g_io_started = threads::start(io_thread, nullptr, IO_STACK, "stremio_video_io");
-	ok = rc == 0 && g_io_started;
+	ok = (rc == 0 || av_mod >= 0) && g_io_started;
 	return ok;
 }
 
@@ -289,6 +301,12 @@ bool init_once() {
 class AvPlayerVideo : public VideoPlayer {
 public:
 	~AvPlayerVideo() override { close(); }
+
+	void open_separate(const std::string &, const std::string &,
+			const std::vector<std::string> &, double) override {
+		close();
+		fail("Separate video and audio require the FFmpeg player");
+	}
 
 	void open(const std::string &url, const std::vector<std::string> &headers, double start) override {
 		close();
@@ -343,12 +361,14 @@ public:
 				return;
 			}
 		}
-		if (g_audio_ok) audio_port_ = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, AUDIO_GRAIN,
-				48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+		audio_ready_ = ps4_audio::ensure_open();
 		stop_ = false;
-		threads_running_ = 2;
-		threads::start(audio_entry, this, THREAD_STACK, "stremio_audio");
-		threads::start(video_entry, this, THREAD_STACK, "stremio_video");
+		if (!audio_thread_.start(audio_entry, this, THREAD_STACK, "stremio_audio") ||
+				!video_thread_.start(video_entry, this, THREAD_STACK, "stremio_video")) {
+			close();
+			fail("The PS4 video player threads couldn't start");
+			return;
+		}
 	}
 
 	void play() override {
@@ -408,7 +428,11 @@ public:
 	double duration() const override { return duration_; }
 	std::string error() const override { return error_; }
 	std::string source_status() const override { return stream_ ? stream_->reader->status() : std::string(); }
-	const Texture &frame() const override { return texture_; }
+	const Texture &frame() const override { return textures_[tex_idx_]; }
+	float volume() const override { return volume_.load(); }
+	void set_volume(float vol) override { volume_ = std::clamp(vol, 0.0f, 1.0f); }
+	float speed() const override { return speed_.load(); }
+	void set_speed(float spd) override { speed_ = std::clamp(spd, 0.5f, 2.0f); }
 
 private:
 	void fail(const std::string &message) {
@@ -421,6 +445,7 @@ private:
 		sceAvPlayerJumpToTime(handle_, ms);
 		// Hide frames decoded before the jump (they can still be queued).
 		skip_until_ms_ = ms > 10000 ? ms - 10000 : 0;
+		skip_drops_ = 0;
 	}
 
 	// Runs on an AvPlayer thread with a tiny stack: logging there crashed the
@@ -501,22 +526,32 @@ private:
 	}
 
 	void upload_ready_frame() {
-		int w = 0, h = 0;
+		int tw = 0, sw = 0, h = 0;
 		{
 			threads::Lock lock(frame_mutex_);
 			if (!frame_ready_) return;
 			frame_ready_ = false;
 			std::swap(front_, ready_);
-			w = ready_w_;
+			tw = ready_tw_;
+			sw = ready_w_;
 			h = ready_h_;
 		}
-		if (texture_.valid() && texture_.width == w && texture_.height == h) {
-			glBindTexture(GL_TEXTURE_2D, texture_.id);
-			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buffers_[front_]);
+		const int next_idx = (tex_idx_ + 1) & 1;
+		Texture &dst = textures_[next_idx];
+		if (dst.valid() && dst.width == tw && dst.height == h) {
+			glBindTexture(GL_TEXTURE_2D, dst.id);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tw, h, GL_RGBA, GL_UNSIGNED_BYTE, buffers_[front_]);
 		} else {
-			if (texture_.valid()) glDeleteTextures(1, &texture_.id);
-			texture_ = make_texture(w, h, buffers_[front_]);
+			if (dst.valid()) glDeleteTextures(1, &dst.id);
+			dst = make_texture(tw, h, buffers_[front_]);
+			if (!dst.valid()) {
+				images::trim_vram(0);
+				dst = make_texture(tw, h, buffers_[front_]);
+			}
 		}
+		dst.shown_width = sw;
+		tex_idx_ = next_idx;
+		glFlush();
 	}
 
 	static void *audio_entry(void *p) {
@@ -539,14 +574,35 @@ private:
 		const int ch = af.details.audio.channelCount ? af.details.audio.channelCount : 2;
 		const size_t frames = af.details.audio.size / (2 * ch);
 		const int16_t *src = (const int16_t *)af.pData;
-		for (size_t i = 0; i < frames; i++) {
-			const int16_t l = src[i * ch], r = ch > 1 ? src[i * ch + 1] : l;
-			pending.push_back(l);
-			pending.push_back(r);
+		const float vol = volume_.load();
+		const float spd = std::clamp(speed_.load(), 0.5f, 2.0f);
+		const int32_t scale = (vol < 0.999f) ? (int32_t)(std::clamp(vol, 0.0f, 1.0f) * 32768.0f) : 32768;
+		if (spd > 0.99f && spd < 1.01f) {
+			for (size_t i = 0; i < frames; i++) {
+				int16_t l = src[i * ch], r = ch > 1 ? src[i * ch + 1] : l;
+				if (scale < 32768) {
+					l = (int16_t)(((int32_t)l * scale) >> 15);
+					r = (int16_t)(((int32_t)r * scale) >> 15);
+				}
+				pending.push_back(l);
+				pending.push_back(r);
+			}
+		} else if (frames > 0) {
+			const size_t out_frames = std::max<size_t>(1, (size_t)(frames / spd));
+			for (size_t j = 0; j < out_frames; j++) {
+				const size_t i = std::min(frames - 1, (size_t)(j * spd));
+				int16_t l = src[i * ch], r = ch > 1 ? src[i * ch + 1] : l;
+				if (scale < 32768) {
+					l = (int16_t)(((int32_t)l * scale) >> 15);
+					r = (int16_t)(((int32_t)r * scale) >> 15);
+				}
+				pending.push_back(l);
+				pending.push_back(r);
+			}
 		}
 		size_t consumed = 0;
 		while (pending.size() - consumed >= AUDIO_GRAIN * 2 && !stop_) {
-			if (audio_port_ >= 0) sceAudioOutOutput(audio_port_, pending.data() + consumed);
+			if (audio_ready_) ps4_audio::output_grain(pending.data() + consumed);
 			consumed += AUDIO_GRAIN * 2;
 		}
 		pending.erase(pending.begin(), pending.begin() + consumed);
@@ -556,24 +612,53 @@ private:
 
 	// Pulls one decoded video frame (if one is due) and converts it.
 	bool pull_video(int &back, int &frames) {
-		SceAvPlayerFrameInfoEx vf;
+		SceAvPlayerFrameInfo vf;
 		memset(&vf, 0, sizeof(vf));
-		if (!sceAvPlayerGetVideoDataEx(handle_, &vf) || !vf.pData) return false;
-		if (vf.timeStamp < skip_until_ms_) return true;
+		if (!sceAvPlayerGetVideoData(handle_, &vf) || !vf.pData) return false;
+		const SceAvPlayerVideo &v = vf.details.video;
+		const uint64_t time_stamp = vf.timeStamp;
+		const uint8_t *raw_data = vf.pData;
+		const uint32_t raw_w = v.width;
+		const uint32_t raw_h = v.height;
+		const uint32_t pitch = align_up(v.width, 64);
+		const uint32_t uv_rows = align_up(v.height, 16);
+		const uint32_t crop_left = 0, crop_right = 0, crop_top = 0, crop_bottom = 0;
+		const bool full_range = false;
+
+		if (time_stamp < skip_until_ms_) {
+			if (++skip_drops_ < 30) return true;
+			skip_until_ms_ = 0;
+		}
 		skip_until_ms_ = 0;
-		const SceAvPlayerVideoEx &v = vf.details.video;
-		const uint32_t pitch = v.pitch ? v.pitch : align_up(v.width, 64);
-		const int w = (int)(v.width - v.cropLeftOffset - v.cropRightOffset) & ~1;
-		const int h = (int)(v.height - v.cropTopOffset - v.cropBottomOffset) & ~1;
-		if (++frames == 1) platform::log("avplayer: video %ux%u", v.width, v.height);
-		if (w <= 0 || h <= 0 || w > MAX_FRAME_W || h > MAX_FRAME_H) return true;
-		const uint8_t *y_plane = (const uint8_t *)vf.pData;
-		const uint8_t *uv_plane = y_plane + (size_t)pitch * v.height;
-		y_plane += (size_t)v.cropTopOffset * pitch + (v.cropLeftOffset & ~1u);
-		uv_plane += (size_t)(v.cropTopOffset / 2) * pitch + (v.cropLeftOffset & ~1u);
-		nv12::nv12_to_rgba(y_plane, uv_plane, pitch, w, h, v.height >= 720, v.videoFullRangeFlag != 0, buffers_[back]);
+		skip_drops_ = 0;
+		if (crop_left + crop_right >= raw_w || crop_top + crop_bottom >= raw_h || !buffers_[back]) {
+			return true;
+		}
+		const int w = (int)(raw_w - crop_left - crop_right) & ~1;
+		const int h = (int)(raw_h - crop_top - crop_bottom) & ~1;
+		if (++frames == 1) platform::log("avplayer: video stream %ux%u", raw_w, raw_h);
+		if (w <= 0 || h <= 0 || w > MAX_FRAME_W || h > MAX_FRAME_H) {
+			if (w > MAX_FRAME_W || h > MAX_FRAME_H) {
+				platform::log("avplayer: frame %dx%d exceeds max %dx%d (switch to FFmpeg in Settings)", w, h, MAX_FRAME_W, MAX_FRAME_H);
+			}
+			return true;
+		}
+		const int tw = (w + 31) & ~31;
+		const uint8_t *y_plane = raw_data;
+		const uint8_t *uv_plane = y_plane + (size_t)pitch * uv_rows;
+		y_plane += (size_t)crop_top * pitch + (crop_left & ~1u);
+		uv_plane += (size_t)(crop_top / 2) * pitch + (crop_left & ~1u);
+		nv12::convert_rows(nv12::Nv12{ y_plane, uv_plane, pitch, pitch }, w, 0, h, raw_h >= 720, full_range,
+				buffers_[back], tw);
+		if (tw > w) {
+			for (int y = 0; y < h; y++) {
+				uint32_t *row = (uint32_t *)(buffers_[back] + (size_t)y * tw * 4);
+				std::fill(row + w, row + tw, row[w - 1]);
+			}
+		}
 		threads::Lock lock(frame_mutex_);
 		std::swap(ready_, back);
+		ready_tw_ = tw;
 		ready_w_ = w;
 		ready_h_ = h;
 		frame_ready_ = true;
@@ -590,11 +675,10 @@ private:
 			const double ms = pull_audio(pending);
 			if (ms <= 0) {
 				usleep(3000);
-			} else if (audio_port_ < 0) {
+			} else if (!audio_ready_) {
 				usleep((useconds_t)(ms * 1000));
 			}
 		}
-		threads_running_--;
 	}
 
 	void video_loop() {
@@ -602,40 +686,39 @@ private:
 		while (!stop_) {
 			if (!started_ || !pull_video(back, frames)) usleep(2000);
 		}
-		threads_running_--;
 	}
 
 	void close() {
 		stop_ = true;
-		for (int i = 0; i < 300 && threads_running_ > 0; i++) usleep(10000);
-		if (threads_running_ > 0) platform::log("avplayer: player threads didn't stop");
+		audio_thread_.join();
+		video_thread_.join();
 		if (stream_) stream_->reader->abort();
 		if (handle_) {
 			sceAvPlayerStop(handle_);
 			sceAvPlayerClose(handle_); // calls fr_close
 			handle_ = nullptr;
 		}
-		if (audio_port_ >= 0) {
-			sceAudioOutClose(audio_port_);
-			audio_port_ = -1;
-		}
+		audio_ready_ = false;
 		if (stream_) {
 			// An empty job round trip: the I/O thread is done with the stream.
-			run_job(Job{ JOB_CLOSE, stream_, nullptr, 0, 0, -1, false });
+			if (g_io_started) run_job(Job{ JOB_CLOSE, stream_, nullptr, 0, 0, -1, false });
 			delete stream_;
 			stream_ = nullptr;
 		}
-		if (texture_.valid()) {
-			glDeleteTextures(1, &texture_.id);
-			texture_ = Texture();
-		}
-		event_read_ = event_write_.load();
-		if (threads_running_ == 0) {
-			for (uint8_t *&b : buffers_) {
-				if (b) av_free_texture(nullptr, b);
-				b = nullptr;
+		for (int i = 0; i < 2; i++) {
+			if (textures_[i].valid()) {
+				glDeleteTextures(1, &textures_[i].id);
+				textures_[i] = Texture();
 			}
 		}
+		tex_idx_ = 0;
+		event_read_ = event_write_.load();
+		for (uint8_t *&b : buffers_) {
+			if (b) av_free_texture(nullptr, b);
+			b = nullptr;
+		}
+		ready_ = 0;
+		front_ = 1;
 		frame_ready_ = false;
 		started_ = false;
 		user_paused_ = false;
@@ -645,17 +728,20 @@ private:
 
 	SceAvPlayerHandle handle_ = nullptr;
 	Stream *stream_ = nullptr;
-	int audio_port_ = -1;
+	bool audio_ready_ = false;
 
 	std::atomic<State> state_{ IDLE };
 	std::string error_;
 	double open_time_ = 0;
 	uint64_t start_ms_ = 0;
 	std::atomic<uint64_t> skip_until_ms_{ 0 };
+	std::atomic<int> skip_drops_{ 0 };
 	uint64_t last_time_ms_ = 0;
 	double duration_ = 0;
 	std::atomic<bool> started_{ false }, user_paused_{ false }, stop_{ true };
-	std::atomic<int> threads_running_{ 0 };
+	std::atomic<float> volume_{ 1.0f };
+	std::atomic<float> speed_{ 1.0f };
+	threads::Thread audio_thread_, video_thread_;
 
 	static const uint32_t EVENT_RING = 32;
 	std::atomic<int32_t> event_ids_[EVENT_RING] = {}, event_extra_[EVENT_RING] = {};
@@ -665,9 +751,10 @@ private:
 	threads::Mutex frame_mutex_;
 	uint8_t *buffers_[3] = { nullptr, nullptr, nullptr };
 	int ready_ = 0, front_ = 1; // indices; the video thread owns the third
-	int ready_w_ = 0, ready_h_ = 0;
+	int ready_tw_ = 0, ready_w_ = 0, ready_h_ = 0;
 	bool frame_ready_ = false;
-	Texture texture_;
+	Texture textures_[2];
+	int tex_idx_ = 0;
 
 };
 

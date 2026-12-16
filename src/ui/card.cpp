@@ -14,28 +14,22 @@ Card Card::from_meta(const MetaItem &m) {
 	Card c;
 	c.title = m.name;
 	c.subtitle = m.release_info;
+	if (!m.imdb_rating.empty()) {
+		c.subtitle += (c.subtitle.empty() ? "" : " \xC2\xB7 ") + std::string("IMDb ") + m.imdb_rating;
+	}
 	c.images = m.landscape_images();
 	c.meta_id = m.id;
 	c.type = m.type;
+	c.rated = m.rated;
 	c.poster = m.poster;
 	c.release_info = m.release_info;
 	return c;
 }
 
-std::string type_label(const std::string &type) {
-	if (type == "movie") return "Movies";
-	if (type == "series") return "Series";
-	if (type == "channel") return "Channels";
-	if (type == "tv") return "TV";
-	std::string label = type;
-	if (!label.empty()) label[0] = (char)toupper((unsigned char)label[0]);
-	return label;
-}
-
 namespace {
 // Artwork (or the title's initial) in a rounded w x h box.
 void draw_artwork(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h) {
-	r.rounded_rect(x, y, w, h, theme::radius_field(), theme::BASE_200);
+	r.rounded_rect(x, y, w, h, theme::RADIUS_FIELD, theme::BASE_200);
 	const Texture &art = images::first(c.images);
 	if (art.valid()) {
 		r.image_cover(art, x, y, w, h);
@@ -51,43 +45,56 @@ void draw_artwork(Renderer &r, Fonts &fonts, const Card &c, float x, float y, fl
 // The artwork is square-cornered: cap its corners in the colour behind it
 // (the focus ring while it shows).
 void round_artwork(Renderer &r, const Card &c, float x, float y, float w, float h) {
-	r.round_corners(x, y, w, h, theme::radius_field(),
+	r.round_corners(x, y, w, h, theme::RADIUS_FIELD,
 			c.focus > 0.02f ? mix(theme::BASE_100, theme::PRIMARY, c.focus) : theme::BASE_100);
 }
 
-void draw_badge(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w) {
+void draw_badge(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h = 999.0f) {
 	if (c.badge.empty()) return;
-	const float bw = ui::badge_width(fonts.body, c.badge);
-	ui::badge(r, fonts.body, c.badge, x + w - S(16) - bw, y + S(16), theme::ACCENT, theme::ACCENT_CONTENT);
+	Font &f = h <= 190.0f ? fonts.small : fonts.body;
+	const float pad = h <= 190.0f ? (h * 0.08f) : S(16);
+	const float max_bw = std::max(S(40), w - 2 * pad);
+	const std::string fit = f.ellipsize(c.badge, max_bw);
+	const float bw = ui::badge_width(f, fit);
+	ui::badge(r, f, fit, x + w - pad - bw, y + pad, theme::ACCENT, theme::ACCENT_CONTENT);
 }
 } // namespace
 
 void draw_card(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h) {
-	const float R = theme::radius_field();
+	const float R = theme::RADIUS_FIELD;
+	const bool compact = h <= 190.0f;
+	const float cs = h / 122.0f; // proportional card scale for compact Home rows
 	ui::begin_focus(r, x, y, w, h, R, c.focus);
+	ui::glass_panel(r, x, y, w, h, R, theme::BASE_200, 0.9f,
+			c.focus > 0.02f ? theme::PRIMARY : theme::BASE_300);
 	draw_artwork(r, fonts, c, x, y, w, h);
-	r.vertical_fade(x, y + h * 0.35f, w, h * 0.65f, theme::BASE_100, 0.0f, 0.95f);
+	r.vertical_fade(x, y + h * (compact ? 0.25f : 0.35f), w, h * (compact ? 0.75f : 0.65f), theme::BASE_100, 0.0f, 0.95f);
 	round_artwork(r, c, x, y, w, h);
 
-	const float pad = S(24);
-	float baseline = y + h - S(22);
+	const float pad = compact ? (12.0f * cs) : S(24);
+	float baseline = y + h - (compact ? (11.0f * cs) : S(22));
 	if (c.progress > 0) {
-		const float bar_h = S(6), bar_y = y + h - S(20) - bar_h;
+		const float bar_h = compact ? std::max(3.0f, 4.0f * cs) : S(6);
+		const float bar_y = y + h - (compact ? (9.0f * cs) : S(20)) - bar_h;
 		ui::progress(r, x + pad, bar_y, w - 2 * pad, bar_h, c.progress);
-		baseline = bar_y - S(14);
+		baseline = bar_y - (compact ? (8.0f * cs) : S(14));
 	}
+	Font &sub_font = compact ? fonts.small : fonts.body;
+	Font &title_font = compact ? (cs < 0.85f ? fonts.small : fonts.body) : fonts.card_title;
 	if (!c.subtitle.empty()) {
-		r.text(fonts.body, fonts.body.ellipsize(c.subtitle, w - 2 * pad), x + pad, baseline, theme::BASE_CONTENT_MUTED);
-		baseline -= S(32);
+		r.text(sub_font, sub_font.ellipsize(c.subtitle, w - 2 * pad), x + pad, baseline, theme::BASE_CONTENT_MUTED);
+		baseline -= compact ? std::max(15.0f, 19.0f * cs) : S(32);
 	}
-	r.text(fonts.card_title, fonts.card_title.ellipsize(c.title, w - 2 * pad), x + pad, baseline, theme::BASE_CONTENT);
-	draw_badge(r, fonts, c, x, y, w);
+	r.text(title_font, title_font.ellipsize(c.title, w - 2 * pad), x + pad, baseline, theme::BASE_CONTENT);
+	draw_badge(r, fonts, c, x, y, w, h);
 	ui::end_focus(r, x, y, w, h, R, c.focus);
 }
 
 void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h) {
-	const float R = theme::radius_field();
+	const float R = theme::RADIUS_FIELD;
 	ui::begin_focus(r, x, y, w, h, R, c.focus);
+	ui::glass_panel(r, x, y, w, h, R, theme::BASE_200, 0.9f,
+			c.focus > 0.02f ? theme::PRIMARY : theme::BASE_300);
 	draw_artwork(r, fonts, c, x, y, w, h);
 	if (c.progress > 0) {
 		const float pad = S(14), bar_h = S(6);
@@ -98,12 +105,10 @@ void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, flo
 	draw_badge(r, fonts, c, x, y, w);
 	ui::end_focus(r, x, y, w, h, R, c.focus);
 
-	// Caption (not scaled; it brightens with the focus like the poster).
-	const float alpha = theme::ALPHA_UNFOCUSED + (1.0f - theme::ALPHA_UNFOCUSED) * c.focus;
-	r.text(fonts.card_title, fonts.card_title.ellipsize(c.title, w), x, y + h + S(46), theme::BASE_CONTENT.with_alpha(alpha));
+	// Caption (crisp outlined text at all times).
+	r.text(fonts.card_title, fonts.card_title.ellipsize(c.title, w), x, y + h + S(46), theme::BASE_CONTENT);
 	if (!c.subtitle.empty()) {
-		r.text(fonts.body, fonts.body.ellipsize(c.subtitle, w), x, y + h + S(74),
-				theme::BASE_CONTENT_MUTED.with_alpha(alpha));
+		r.text(fonts.body, fonts.body.ellipsize(c.subtitle, w), x, y + h + S(74), theme::BASE_CONTENT_MUTED);
 	}
 }
 
@@ -114,6 +119,7 @@ void open_details(const Card &c, Fonts &fonts, Navigator &nav) {
 	t.name = c.title;
 	t.poster = c.poster;
 	t.release_info = c.release_info;
+	t.rated = c.rated;
 	t.images = c.images;
 	nav.push(std::unique_ptr<Screen>(new DetailsScreen(fonts, nav, t)));
 }
@@ -131,7 +137,9 @@ bool CardRow::from_board(const BoardRow &b, const std::string &loading, const st
 	} else if (b.items.empty()) {
 		return false;
 	}
-	for (const MetaItem &m : b.items) out.cards.push_back(Card::from_meta(m));
+	for (const MetaItem &m : b.items) {
+		out.cards.push_back(Card::from_meta(m));
+	}
 	return true;
 }
 
@@ -166,20 +174,34 @@ void update_row(CardRow &row, bool focused, const CardRowLayout &l, float view, 
 	row.scroll = ui::follow(row.scroll, row.selected * (l.card_w + l.gap), l.card_w, view, dt);
 }
 
-void draw_row(Renderer &r, Fonts &fonts, const CardRow &row, const CardRowLayout &l, float x, float y, float view) {
-	r.text(fonts.section, fonts.section.ellipsize(row.title, view), x, y + S(34), theme::BASE_CONTENT);
+void draw_row(Renderer &r, Fonts &fonts, const CardRow &row, const CardRowLayout &l, float x, float y, float view,
+		float clip_top, float clip_bottom) {
+	const bool compact = l.cards_offset < l.card_h * 0.42f;
+	Font &hdr_font = compact ? (l.card_h < 105.0f ? fonts.body : fonts.card_title) : fonts.section;
+	// Calculate upward expansion of a focused card (scale growth + focus ring + descender padding)
+	const float focus_grow_y = l.card_h * (theme::FOCUS_SCALE - 1.0f) * 0.5f + theme::FOCUS_RING * theme::FOCUS_SCALE + S(11);
+	const float hdr_y = compact
+			? std::min(y + l.cards_offset - focus_grow_y, y + l.cards_offset * 0.52f)
+			: std::min(y + S(34), y + l.cards_offset - focus_grow_y);
+	const float margin = S(40); // leave room for the focused card's ring
+	r.begin_clip(x - margin, clip_top, view + 2 * margin, std::max(0.0f, clip_bottom - clip_top));
 	if (row.cards.empty()) {
-		r.text(fonts.body, fonts.body.ellipsize(row.status, view), x, y + S(80),
+		r.text(hdr_font, hdr_font.ellipsize(row.title, view), x, hdr_y, theme::BASE_CONTENT);
+		r.text(fonts.body, fonts.body.ellipsize(row.status, view), x, y + (compact ? l.status_height * 0.68f : S(80)),
 				row.status_is_error ? theme::ERROR : theme::BASE_CONTENT_MUTED);
+		r.end_clip();
 		return;
 	}
-	const float screen_w = 1920, margin = S(40); // the focused card grows past its bounds
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < (int)row.cards.size(); i++) {
 			if ((pass == 0) == (row.cards[i].focus > 0.5f)) continue;
 			const float cx = x + i * (l.card_w + l.gap) - row.scroll;
-			if (cx > screen_w + margin || cx + l.card_w < -margin) continue; // off screen: don't load its art
+			if (cx > x + view + margin || cx + l.card_w < x - margin) continue;
 			draw_card(r, fonts, row.cards[i], cx, y + l.cards_offset, l.card_w, l.card_h);
 		}
 	}
+	// Draw row header after card passes so a focused selector ring can never clip or cover the bottom of the text
+	r.text(hdr_font, hdr_font.ellipsize(row.title, view), x, hdr_y, theme::BASE_CONTENT);
+	r.end_clip();
 }
+

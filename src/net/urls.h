@@ -9,6 +9,7 @@ namespace urls {
 
 // "scheme://host[:port]", lowercased, without any "user:pass@".
 std::string origin(const std::string &url);
+bool is_loopback(const std::string &url);
 
 // Authorization, Cookie and Proxy-Authorization ("Name: value"). Like browsers
 // and curl, the app drops these when a redirect leaves the original origin.

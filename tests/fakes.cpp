@@ -1,6 +1,7 @@
 #include "fakes.h"
 
 #include "../src/platform/platform.h"
+#include "../src/render/renderer.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -11,6 +12,7 @@
 namespace fake {
 
 std::map<std::string, std::string> files;
+bool fail_writes = false;
 double now = 1000;
 int64_t unix_time = 1760000000; // 2025-10-09
 std::function<http::Response(const http::Request &)> handler;
@@ -26,11 +28,27 @@ std::deque<Pending> g_pending;
 
 void reset() {
 	files.clear();
+	fail_writes = false;
 	now = 1000;
 	unix_time = 1760000000;
 	handler = nullptr;
 	requests.clear();
 	g_pending.clear();
+}
+
+void settle_one(std::size_t index) {
+	if (index >= g_pending.size()) return;
+	Pending p = std::move(g_pending[index]);
+	g_pending.erase(g_pending.begin() + index);
+	http::Response res;
+	if (handler) {
+		res = handler(p.request);
+	} else {
+		res.error = "no handler";
+	}
+	if (res.status == 0 && res.error.empty()) res.error = "not found: " + p.request.url;
+	if (p.on_worker) p.on_worker(res);
+	if (p.on_done) p.on_done(res);
 }
 
 void settle() {
@@ -83,6 +101,7 @@ bool read_file(const std::string &path, std::string &out) {
 }
 
 bool write_file(const std::string &path, const std::string &data) {
+	if (fake::fail_writes) return false;
 	fake::files[path] = data;
 	return true;
 }
@@ -93,6 +112,11 @@ bool remove_file(const std::string &path) {
 
 } // namespace platform
 
+Color rgb(uint32_t hex, float alpha) {
+	return Color{ ((hex >> 16) & 0xFF) / 255.0f, ((hex >> 8) & 0xFF) / 255.0f,
+			(hex & 0xFF) / 255.0f, alpha };
+}
+
 // --- http ----------------------------------------------------------------------------
 
 namespace http {
@@ -102,9 +126,10 @@ void send(const Request &request, Callback on_done, Callback on_worker) {
 	fake::g_pending.push_back({ request, std::move(on_done), std::move(on_worker) });
 }
 
-void get(const std::string &url, Callback on_done, Callback on_worker) {
+void get(const std::string &url, Callback on_done, Callback on_worker, int priority) {
 	Request r;
 	r.url = url;
+	r.priority = priority;
 	send(r, std::move(on_done), std::move(on_worker));
 }
 

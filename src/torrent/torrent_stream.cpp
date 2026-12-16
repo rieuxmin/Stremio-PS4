@@ -25,6 +25,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 
@@ -90,6 +91,7 @@ bool is_video(const std::string &path) {
 class Engine : public std::enable_shared_from_this<Engine> {
 public:
 	explicit Engine(const Magnet &m);
+	~Engine();
 
 	bool start();
 	bool wait_ready();
@@ -180,7 +182,8 @@ private:
 	threads::Mutex mutex_;
 	threads::CondVar ready_cv_; // open(): info known, or failed
 	threads::CondVar piece_cv_; // read(): a piece arrived, or abort
-	std::atomic<bool> stopping_{ false }, aborted_{ false }, engine_running_{ false };
+	threads::Thread engine_thread_;
+	std::atomic<bool> stopping_{ false }, aborted_{ false };
 	// guarded
 	bool ready_ = false;
 	std::string error_, status_;
@@ -189,6 +192,7 @@ private:
 	std::map<int, std::vector<uint8_t>> cache_; // verified pieces
 	uint64_t cache_bytes_ = 0;
 	std::vector<net::Endpoint> incoming_peers_, incoming_nodes_;
+	std::deque<std::string> pending_trackers_;
 	int announces_running_ = 0;
 
 	// set before ready_, read-only afterwards
@@ -247,42 +251,55 @@ Engine::Engine(const Magnet &m) : magnet_(m) {
 	handshake_.append((const char *)peer_id_, 20);
 }
 
+Engine::~Engine() {
+	stop();
+}
+
 // --- threads and the shared side --------------------------------------------------
 
-struct EngineRef {
-	std::shared_ptr<Engine> engine;
-	std::string url;
+struct BootstrapTask {
+	std::weak_ptr<Engine> engine;
+};
+
+struct AnnounceTask {
+	std::weak_ptr<Engine> engine;
+	uint8_t info_hash[20];
+	uint8_t peer_id[20];
 };
 
 bool Engine::start() {
 	started_ = platform::now();
-	engine_running_ = true;
-	if (!threads::start(engine_entry, new EngineRef{ shared_from_this(), "" }, 512 * 1024, "stremio_torrent")) {
-		engine_running_ = false;
+	if (!engine_thread_.start(engine_entry, this, 512 * 1024, "stremio_torrent")) {
 		fail("Couldn't start the torrent engine");
 		return false;
 	}
-	threads::start(bootstrap_entry, new EngineRef{ shared_from_this(), "" }, 1024 * 1024, "stremio_dht_dns");
+	std::weak_ptr<Engine> weak(shared_from_this());
+	auto *bt = new BootstrapTask{ weak };
+	if (!threads::start(bootstrap_entry, bt, 1024 * 1024, "stremio_dht_dns")) {
+		delete bt;
+	}
 	start_announce_round();
 	return true;
 }
 
 void *Engine::engine_entry(void *arg) {
-	std::unique_ptr<EngineRef> ref((EngineRef *)arg);
-	ref->engine->run();
-	ref->engine->engine_running_ = false;
+	static_cast<Engine *>(arg)->run();
 	return nullptr;
 }
 
 void *Engine::bootstrap_entry(void *arg) {
-	std::unique_ptr<EngineRef> ref((EngineRef *)arg);
-	Engine &e = *ref->engine;
+	std::unique_ptr<BootstrapTask> task(static_cast<BootstrapTask *>(arg));
 	for (const auto &b : DHT_BOOTSTRAP) {
-		if (e.stopping_) break;
+		{
+			std::shared_ptr<Engine> e = task->engine.lock();
+			if (!e || e->stopping_) break;
+		} // drop strong Engine reference before blocking DNS lookup
 		uint32_t ip;
 		if (net::resolve(b[0], ip)) {
-			threads::Lock lock(e.mutex_);
-			e.incoming_nodes_.push_back(net::Endpoint{ ip, (uint16_t)atoi(b[1]) });
+			std::shared_ptr<Engine> e = task->engine.lock();
+			if (!e || e->stopping_) break;
+			threads::Lock lock(e->mutex_);
+			if (!e->stopping_) e->incoming_nodes_.push_back(net::Endpoint{ ip, (uint16_t)atoi(b[1]) });
 		} else {
 			platform::log("torrent: dns failed for %s", b[0]);
 		}
@@ -295,36 +312,77 @@ void Engine::start_announce_round() {
 	for (const std::string &t : default_trackers()) {
 		if (std::find(list.begin(), list.end(), t) == list.end()) list.push_back(t);
 	}
-	for (const std::string &url : list) {
-		{
-			threads::Lock lock(mutex_);
-			announces_running_++;
+	int to_spawn = 0;
+	{
+		threads::Lock lock(mutex_);
+		if (stopping_) return;
+		for (const std::string &url : list) {
+			if (std::find(pending_trackers_.begin(), pending_trackers_.end(), url) == pending_trackers_.end()) {
+				pending_trackers_.push_back(url);
+			}
 		}
+		constexpr int MAX_ANNOUNCE_WORKERS = 3;
+		const int want_workers = (int)std::min<size_t>(MAX_ANNOUNCE_WORKERS, pending_trackers_.size());
+		if (want_workers > announces_running_) {
+			to_spawn = want_workers - announces_running_;
+			announces_running_ += to_spawn;
+		}
+	}
+	std::weak_ptr<Engine> weak(shared_from_this());
+	for (int i = 0; i < to_spawn; i++) {
+		auto *task = new AnnounceTask;
+		task->engine = weak;
+		memcpy(task->info_hash, magnet_.info_hash, 20);
+		memcpy(task->peer_id, peer_id_, 20);
 		// HTTP trackers go through libSceHttp, which needs a big stack.
-		if (!threads::start(announce_entry, new EngineRef{ shared_from_this(), url }, 1024 * 1024, "stremio_announce")) {
+		if (!threads::start(announce_entry, task, 1024 * 1024, "stremio_announce")) {
+			delete task;
 			threads::Lock lock(mutex_);
-			announces_running_--;
+			if (announces_running_ > 0) announces_running_--;
 		}
 	}
 	last_announce_ = platform::now();
 }
 
 void *Engine::announce_entry(void *arg) {
-	std::unique_ptr<EngineRef> ref((EngineRef *)arg);
-	Engine &e = *ref->engine;
-	if (!e.stopping_) {
-		const uint64_t left = e.file_len_ ? e.file_len_.load() : (1ull << 30);
-		AnnounceResult r = announce(ref->url, e.magnet_.info_hash, e.peer_id_, left);
-		if (r.error.empty()) {
-			platform::log("torrent: %s: %zu peers (%d seeders, %d leechers)", ref->url.c_str(), r.peers.size(), r.seeders, r.leechers);
-		} else {
-			platform::log("torrent: %s: %s", ref->url.c_str(), r.error.c_str());
+	std::unique_ptr<AnnounceTask> task(static_cast<AnnounceTask *>(arg));
+	struct WorkerGuard {
+		std::weak_ptr<Engine> &weak;
+		~WorkerGuard() {
+			if (std::shared_ptr<Engine> e = weak.lock()) {
+				threads::Lock lock(e->mutex_);
+				if (e->announces_running_ > 0) e->announces_running_--;
+			}
 		}
-		threads::Lock lock(e.mutex_);
-		e.incoming_peers_.insert(e.incoming_peers_.end(), r.peers.begin(), r.peers.end());
+	} guard{ task->engine };
+
+	for (;;) {
+		std::string url;
+		uint64_t left = 1ull << 30;
+		{
+			std::shared_ptr<Engine> e = task->engine.lock();
+			if (!e || e->stopping_) break;
+			threads::Lock lock(e->mutex_);
+			if (e->stopping_ || e->pending_trackers_.empty()) break;
+			url = std::move(e->pending_trackers_.front());
+			e->pending_trackers_.pop_front();
+			left = e->file_len_ ? e->file_len_.load() : (1ull << 30);
+		} // drop strong Engine reference before blocking tracker DNS / I/O
+		AnnounceResult r = announce(url, task->info_hash, task->peer_id, left);
+		if (r.error.empty()) {
+			platform::log("torrent: %s: %zu peers (%d seeders, %d leechers)", url.c_str(), r.peers.size(), r.seeders, r.leechers);
+		} else {
+			platform::log("torrent: %s: %s", url.c_str(), r.error.c_str());
+		}
+		if (!r.peers.empty()) {
+			std::shared_ptr<Engine> e = task->engine.lock();
+			if (!e || e->stopping_) break;
+			threads::Lock lock(e->mutex_);
+			if (!e->stopping_) {
+				e->incoming_peers_.insert(e->incoming_peers_.end(), r.peers.begin(), r.peers.end());
+			}
+		}
 	}
-	threads::Lock lock(e.mutex_);
-	e.announces_running_--;
 	return nullptr;
 }
 
@@ -366,6 +424,11 @@ void Engine::abort() {
 void Engine::stop() {
 	stopping_ = true;
 	abort();
+	{
+		threads::Lock lock(mutex_);
+		pending_trackers_.clear();
+	}
+	engine_thread_.join();
 }
 
 void Engine::fail(const std::string &message) {
@@ -492,8 +555,9 @@ void Engine::take_shared_input() {
 		}
 	}
 	const double now = platform::now();
+	const uint64_t seed = (uint64_t)(now * 1e6);
 	// Shuffled: trackers list peers in their own order (often oldest first).
-	for (size_t i = peers.size(); i > 1; i--) std::swap(peers[i - 1], peers[(size_t)(now * 1e6 + i * 2654435761u) % i]);
+	for (size_t i = peers.size(); i > 1; i--) std::swap(peers[i - 1], peers[(size_t)((seed + (uint64_t)i * 2654435761ull) % i)]);
 	for (const net::Endpoint &e : peers) add_candidate(e, now);
 	for (const net::Endpoint &e : nodes) dht_->add_node(e);
 	if (want_changed) {
@@ -530,9 +594,14 @@ uint64_t Engine::readahead() const {
 }
 
 void Engine::window(int &first, int &last) const {
+	if (file_len_ == 0 || piece_len_ <= 0 || num_pieces_ <= 0) {
+		first = 0;
+		last = 0;
+		return;
+	}
 	const uint64_t want = std::min<uint64_t>(local_want_, file_len_ - 1);
-	first = (int)((file_off_ + want) / piece_len_);
-	last = (int)((file_off_ + std::min<uint64_t>(file_len_, want + readahead()) - 1) / piece_len_);
+	first = std::clamp((int)((file_off_ + want) / piece_len_), 0, num_pieces_ - 1);
+	last = std::clamp((int)((file_off_ + std::min<uint64_t>(file_len_, want + readahead()) - 1) / piece_len_), first, num_pieces_ - 1);
 }
 
 void Engine::add_candidate(const net::Endpoint &e, double now) {
@@ -755,7 +824,8 @@ void Engine::on_message(Peer &p, uint8_t id, const uint8_t *pl, size_t n, double
 		case 4: // have
 			if (n >= 4) {
 				const uint32_t index = get32(pl);
-				if (index < (1u << 22)) {
+				const size_t max_pieces = num_pieces_ > 0 ? (size_t)num_pieces_ : (1u << 18);
+				if (index < max_pieces) {
 					if (p.have.size() <= index) p.have.resize(index + 1);
 					p.have[index] = true;
 					fill_requests(p, now);
@@ -763,9 +833,13 @@ void Engine::on_message(Peer &p, uint8_t id, const uint8_t *pl, size_t n, double
 			}
 			break;
 		case 5: // bitfield
-			p.have.assign(n * 8, false);
-			for (size_t i = 0; i < n * 8; i++) p.have[i] = (pl[i / 8] >> (7 - i % 8)) & 1;
-			fill_requests(p, now);
+			{
+				const size_t max_bits = num_pieces_ > 0 ? (size_t)num_pieces_ : (1u << 18);
+				const size_t count = std::min(n * 8, max_bits);
+				p.have.assign(count, false);
+				for (size_t i = 0; i < count; i++) p.have[i] = (pl[i / 8] >> (7 - i % 8)) & 1;
+				fill_requests(p, now);
+			}
 			break;
 		case 7: // piece
 			if (n >= 8) on_block(p, get32(pl), get32(pl + 4), pl + 8, n - 8, now);
@@ -906,6 +980,10 @@ bool Engine::got_info(const std::string &raw) {
 			}
 		}
 	}
+	if (pick < 0 || pick >= (int)files.size() || files[pick].length == 0) {
+		fail("No playable video file in this torrent");
+		return false;
+	}
 	const FileEntry &f = files[pick];
 	platform::log("torrent: '%s': %zu files, %d pieces of %lld KiB; playing #%d '%s' (%.1f MiB)", name.c_str(), files.size(),
 			num_pieces, (long long)(piece_len / 1024), pick, f.path.c_str(), f.length / 1048576.0);
@@ -1015,6 +1093,7 @@ void Engine::release(Peer &, const Request &r) {
 	auto it = active_.find(r.piece);
 	if (it == active_.end() || it->second.gen != r.gen) return;
 	Piece &pc = it->second;
+	if (r.block < 0 || r.block >= (int)pc.owners.size()) return;
 	if (pc.owners[r.block] > 0) pc.owners[r.block]--;
 	if (pc.owners[r.block] == 0 && pc.state[r.block] == ASKED) pc.state[r.block] = FREE;
 }
@@ -1039,7 +1118,7 @@ void Engine::on_block(Peer &p, uint32_t index, uint32_t begin, const uint8_t *da
 		}
 	}
 	auto it = active_.find((int)index);
-	if (it != active_.end() && begin % BLOCK == 0 && b < (int)it->second.state.size()) {
+	if (it != active_.end() && begin % BLOCK == 0 && b >= 0 && b < (int)it->second.state.size() && begin < it->second.data.size()) {
 		Piece &pc = it->second;
 		const size_t expect = std::min<size_t>(BLOCK, pc.data.size() - begin);
 		if (pc.state[b] != DONE && len == expect) {
@@ -1053,6 +1132,7 @@ void Engine::on_block(Peer &p, uint32_t index, uint32_t begin, const uint8_t *da
 
 void Engine::piece_complete(int index) {
 	auto it = active_.find(index);
+	if (it == active_.end() || index < 0 || index >= num_pieces_ || (size_t)(index + 1) * 20 > hashes_.size()) return;
 	uint8_t h[20];
 	sha1(it->second.data.data(), it->second.data.size(), h);
 	if (memcmp(h, hashes_.data() + (size_t)index * 20, 20) != 0) {

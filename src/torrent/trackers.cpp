@@ -140,6 +140,7 @@ AnnounceResult announce_http(const std::string &url, const uint8_t info_hash[20]
 	req.url = url + (url.find('?') == std::string::npos ? "?" : "&") + "info_hash=" + escape_bytes(info_hash, 20) +
 			"&peer_id=" + escape_bytes(peer_id, 20) + "&port=6881&uploaded=0&downloaded=0&left=" + std::to_string(left) +
 			"&compact=1&numwant=80";
+	req.timeout_sec = 5;
 	http::Response res = http::perform(req);
 	if (!res.ok()) {
 		r.error = res.error.empty() ? "HTTP " + std::to_string(res.status) : res.error;

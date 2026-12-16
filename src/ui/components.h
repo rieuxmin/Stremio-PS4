@@ -43,6 +43,10 @@ float badge_height(Font &font);
 // Track and fill; `value` 0..1.
 void progress(Renderer &r, float x, float y, float w, float h, float value, float alpha = 1.0f);
 
+// Translucent panel with a rim and interior highlight.
+void glass_panel(Renderer &r, float x, float y, float w, float h, float radius, const Color &tint,
+		float opacity = 0.88f, const Color &rim = theme::BASE_300);
+
 // A dot marking the item in use (the playing track, the current episode).
 void status(Renderer &r, float cx, float cy, const Color &c = theme::ACCENT);
 
@@ -75,5 +79,9 @@ private:
 	bool error_ = false;
 	float time_ = 0;
 };
+
+// Kids profile pill ("KIDS" for 10+, "KIDS 7+" for Little Kids).
+float kids_badge_width(Font &font, int max_age);
+float draw_kids_badge(Renderer &r, Font &font, int max_age, float x, float y);
 
 } // namespace ui

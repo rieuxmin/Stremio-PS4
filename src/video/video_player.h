@@ -11,6 +11,15 @@
 #include <string>
 #include <vector>
 
+#if defined(STREMIO_PS4)
+#include <cstdint>
+
+namespace ps4_audio {
+bool ensure_open();
+bool output_grain(const int16_t *stereo_1024);
+} // namespace ps4_audio
+#endif
+
 class VideoPlayer {
 public:
 	enum State { IDLE, OPENING, BUFFERING, PLAYING, PAUSED, ENDED, FAILED };
@@ -33,10 +42,16 @@ public:
 	// of FFmpeg. Stored as `backend=avplayer` in <data dir>/player.cfg.
 	static bool hardware_selected();
 	static void select_hardware(bool hardware);
+
+	// Autoplay next episode for series (stored as `autoplay=0` or `autoplay=1` in <data dir>/player.cfg).
+	static bool autoplay_selected();
+	static void select_autoplay(bool enabled);
 	virtual ~VideoPlayer() = default;
 
 	// `headers`: extra HTTP request headers ("Name: value").
 	virtual void open(const std::string &url, const std::vector<std::string> &headers, double start_seconds) = 0;
+	virtual void open_separate(const std::string &video_url, const std::string &audio_url,
+			const std::vector<std::string> &headers, double start_seconds) = 0;
 	virtual void play() = 0;
 	virtual void pause() = 0;
 	virtual void seek(double seconds) = 0;
@@ -59,6 +74,17 @@ public:
 	virtual void set_subtitle_track(int) {} // -1 = off
 	// The embedded subtitle to show now (main thread). False if none.
 	virtual bool current_subtitle(Subtitle &) { return false; }
+	// Volume control (0.0f = mute, 1.0f = 100% full volume)
+	virtual float volume() const { return 1.0f; }
+	virtual void set_volume(float /*vol*/) {}
+	// Playback speed control (0.5f to 2.0f, default 1.0f)
+	virtual float speed() const { return 1.0f; }
+	virtual void set_speed(float /*spd*/) {}
+	// Embedded MKV/MP4 chapter recap & intro boundaries (when present in the container)
+	virtual bool recap_range(double &/*start_sec*/, double &/*end_sec*/) const { return false; }
+	virtual bool intro_range(double &/*start_sec*/, double &/*end_sec*/) const { return false; }
+	virtual double chapter_end_after(double /*pos_sec*/) const { return -1.0; }
+
 	// What the input is doing while the player waits (torrent peers and
 	// speed); empty when there's nothing to add to "Buffering…".
 	virtual std::string source_status() const { return std::string(); }

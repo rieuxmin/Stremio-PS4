@@ -8,7 +8,8 @@ bool ByteSource::supports(const std::string &url) {
 	return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0 || torrent::is_magnet(url);
 }
 
-std::unique_ptr<ByteSource> ByteSource::create(const std::string &url, const std::vector<std::string> &headers) {
+std::unique_ptr<ByteSource> ByteSource::create(const std::string &url, const std::vector<std::string> &headers,
+		bool reduced_buffering) {
 	if (torrent::is_magnet(url)) return std::unique_ptr<ByteSource>(new TorrentStream(url));
-	return std::unique_ptr<ByteSource>(new RangeReader(url, headers));
+	return std::unique_ptr<ByteSource>(new RangeReader(url, headers, reduced_buffering));
 }

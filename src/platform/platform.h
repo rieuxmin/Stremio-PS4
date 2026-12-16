@@ -8,6 +8,7 @@
 #endif
 
 #include <cstdint>
+#include <cstddef>
 #include <string>
 
 namespace platform {
@@ -24,7 +25,9 @@ enum Button : uint32_t {
 	BUTTON_L1 = 1u << 7,     // previous tab (keyboard: Q / Page Up)
 	BUTTON_R1 = 1u << 8,     // next tab (keyboard: E / Page Down)
 	BUTTON_TRIANGLE = 1u << 9, // secondary action (keyboard: T)
-	BUTTON_SQUARE = 1u << 10,  // menus such as Discover's filters (keyboard: F)
+	BUTTON_SQUARE = 1u << 10,  // info / action (keyboard: X / I)
+	BUTTON_L2 = 1u << 11,      // left trigger (playback speed -)
+	BUTTON_R2 = 1u << 12,      // right trigger (playback speed +)
 	DIRECTIONS = BUTTON_UP | BUTTON_DOWN | BUTTON_LEFT | BUTTON_RIGHT,
 };
 
@@ -54,12 +57,20 @@ void log(const char *fmt, ...);
 // PS4: /data/stremio_ps4/   Desktop: $XDG_DATA_HOME/stremio_ps4/ (~/.local/share)
 std::string data_dir();
 
+// Folder scanned by GoldHEN Package Installer (ends with '/').
+// PS4: /data/pkg/   Desktop: data_dir() + "pkg/"
+std::string pkg_download_dir();
+
 // Wall-clock time, seconds since the Unix epoch.
 int64_t unix_time();
 
 bool read_file(const std::string &path, std::string &out);
 bool write_file(const std::string &path, const std::string &data);
 bool remove_file(const std::string &path);
+
+enum class TextInputResult { UNAVAILABLE, ACCEPTED, CANCELLED, FAILED };
+TextInputResult text_input(const std::string &title, const std::string &initial,
+		size_t max_characters, std::string &out);
 
 #if defined(STREMIO_PS4)
 // Loads libSceGnmDriver (AvPlayer's H.264 decoder needs it). Once loaded, the

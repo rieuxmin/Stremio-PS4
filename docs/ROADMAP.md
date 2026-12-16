@@ -16,6 +16,15 @@ Nothing here is promised.
 
 ## Features
 
+### YouTube phase 2
+
+The first YouTube phase provides anonymous search and supported public
+on-demand playback, including separate H.264 video and AAC audio.
+Google/YouTube account sign-in is a later phase; live streams and HLS are
+deferred. Ciphered or otherwise unsupported formats remain
+unavailable until they can be handled without weakening TLS or bypassing
+YouTube's safeguards.
+
 ### Up next
 
 When an episode ends, show a "Next episode in 10 s" card with Play and Cancel,

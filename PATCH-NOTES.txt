@@ -1,0 +1,35 @@
+Stremio PS4 v1.5.13 - YouTube playback and keyboard fix
+
+Files changed:
+- src/youtube/youtube.cpp
+- src/ui/youtube_screen.cpp
+- src/ui/youtube_shortcuts.h
+- tests/test_youtube.cpp
+
+Playback request fix:
+- The Android Innertube player context declared Android 11 but omitted
+  androidSdkVersion=30. The Android player client expects this field; omission
+  can produce a nominally OK player response without progressive stream URLs.
+- The request now sends androidSdkVersion=30, matching Android 11 and the
+  existing Android client version / User-Agent. This preserves anonymous
+  playback and the existing direct muxed H.264/AAC-only PS4 player path.
+- No signature-cipher deciphering, DASH muxing, HLS, live streams, login, or
+  unrelated playback modes were added.
+
+Keyboard:
+- Cross selects the focused key / activates Search.
+- Square backspaces one character.
+- Circle clears the query and results while the keyboard is focused.
+- Triangle inserts a space.
+- The keyboard now uses an 8-column layout with four equal-width action keys,
+  larger spacing, and a panel sized to its content instead of extending through
+  the unused lower area.
+- Existing Circle-to-sign-in behavior is preserved outside keyboard focus.
+
+Validation:
+- Focused YouTube unit tests compiled manually and passed: 6 tests, 0 failed checks.
+- The general CMake test build could not configure because this environment is
+  missing SDL2, GLESv2, FreeType, HarfBuzz, and FFmpeg development packages.
+- UI translation-unit compilation could not run because GLES2 headers are absent.
+- No PS4 PKG was built: OpenOrbis toolchain is not configured in this environment.
+- Therefore this patch is source/test validated, not yet verified on PS4 hardware.

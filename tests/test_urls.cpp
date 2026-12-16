@@ -10,6 +10,17 @@ TEST(urls_origin) {
 	CHECK(urls::origin("https://a.example/x") != urls::origin("http://a.example/x"));
 }
 
+TEST(urls_loopback_host_detection) {
+	CHECK(urls::is_loopback("http://127.0.0.1:11470/manifest.json"));
+	CHECK(urls::is_loopback("https://127.12.34.56/resource"));
+	CHECK(urls::is_loopback("http://localhost:11470/"));
+	CHECK(urls::is_loopback("http://[::1]:11470/"));
+	CHECK(urls::is_loopback("http://user:pass@127.0.0.1:11470/"));
+	CHECK(!urls::is_loopback("https://127.0.0.1.example.org/"));
+	CHECK(!urls::is_loopback("https://8.8.8.8/"));
+	CHECK(!urls::is_loopback("http://127.0.0.0.256/"));
+}
+
 TEST(urls_credential_headers) {
 	CHECK(urls::is_credential_header("Authorization: Bearer x"));
 	CHECK(urls::is_credential_header("cookie: a=b"));

@@ -12,8 +12,10 @@ double parse_timestamp(const std::string &s) {
 	for (char c : s) {
 		if (c >= '0' && c <= '9') {
 			if (n == 0 && digits == 0) n = 1;
-			parts[n - 1] = parts[n - 1] * 10 + (c - '0');
-			digits++;
+			if (digits < 9) {
+				parts[n - 1] = parts[n - 1] * 10 + (c - '0');
+				digits++;
+			}
 		} else if ((c == ':' || c == ',' || c == '.') && digits > 0 && n < 4) {
 			n++;
 			digits = 0;

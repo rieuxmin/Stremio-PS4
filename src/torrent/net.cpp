@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 #if defined(STREMIO_PS4)
 #include <orbis/Net.h>
@@ -169,31 +170,63 @@ bool resolve(const std::string &host, uint32_t &ip) {
 		memcpy(&ip, bytes, 4);
 		return true;
 	}
+	struct DnsEntry {
+		uint32_t ip = 0;
+		bool ok = false;
+		double expires = 0.0;
+	};
+	static threads::Mutex dns_cache_mutex;
+	static std::map<std::string, DnsEntry> dns_cache;
+	const double now = platform::now();
+	{
+		threads::Lock lock(dns_cache_mutex);
+		auto it = dns_cache.find(host);
+		if (it != dns_cache.end() && now < it->second.expires) {
+			if (it->second.ok) ip = it->second.ip;
+			return it->second.ok;
+		}
+	}
+	bool ok = false;
+	uint32_t resolved_ip = 0;
 #if defined(STREMIO_PS4)
 	static threads::Mutex pool_mutex;
 	static int pool = -1;
+	int rid = -1;
 	{
 		threads::Lock lock(pool_mutex);
-		if (pool < 0) pool = sceNetPoolCreate("stremio_dns", 64 * 1024, 0);
+		if (pool < 0) pool = sceNetPoolCreate("stremio_dns", 256 * 1024, 0);
+		if (pool >= 0) rid = sceNetResolverCreate("stremio_dns", pool, 0);
 	}
-	const int rid = sceNetResolverCreate("stremio_dns", pool, 0);
-	if (rid < 0) return false;
-	OrbisNetInAddr addr;
-	addr.s_addr = 0;
-	const int rc = sceNetResolverStartNtoa(rid, host.c_str(), &addr, 0, 0, 0);
-	sceNetResolverDestroy(rid);
-	if (rc < 0 || addr.s_addr == 0) return false;
-	ip = addr.s_addr;
-	return true;
+	if (rid >= 0) {
+		OrbisNetInAddr addr;
+		addr.s_addr = 0;
+		const int rc = sceNetResolverStartNtoa(rid, host.c_str(), &addr, 0, 0, 0);
+		{
+			threads::Lock lock(pool_mutex);
+			sceNetResolverDestroy(rid);
+		}
+		if (rc >= 0 && addr.s_addr != 0) {
+			resolved_ip = addr.s_addr;
+			ok = true;
+		}
+	}
 #else
 	addrinfo hints, *res = nullptr;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
-	if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
-	ip = ((const sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
-	freeaddrinfo(res);
-	return true;
+	if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
+		resolved_ip = ((const sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+		freeaddrinfo(res);
+		ok = true;
+	}
 #endif
+	{
+		threads::Lock lock(dns_cache_mutex);
+		if (dns_cache.size() >= 128) dns_cache.clear();
+		dns_cache[host] = DnsEntry{ resolved_ip, ok, platform::now() + (ok ? 300.0 : 90.0) };
+	}
+	if (ok) ip = resolved_ip;
+	return ok;
 }
 
 } // namespace net

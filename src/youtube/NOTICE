@@ -1,0 +1,15 @@
+YouTube Innertube client profiles and direct muxed-stream selection are
+adapted from the approach used by PlaytubePS4:
+https://github.com/LowganDev/PlaytubePS4
+
+Reference revision: a42a9642bd803c2c9cef6def37c64504e34aa685
+Copyright: Logan / PlaytubePS4 contributors
+License: GNU General Public License, version 3 (GPL-3.0), as provided by
+the upstream repository. This project is also GPL-3.0; see the root LICENSE.
+
+Only the anonymous search and direct on-demand stream portions are adapted.
+Playtube's account, live-stream, playlist, and unrelated UI modules are not
+included.
+
+The anonymous IOS_PRODUCER client profile is based on the client configuration
+published by yt-dlp: https://github.com/yt-dlp/yt-dlp (Unlicense).

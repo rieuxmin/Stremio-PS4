@@ -1,3 +1,10 @@
+### v1.0.8
+- **Add-on Options & Deletion Safeguards**: Moved add-on deletion to the controller Options button with a dedicated pop-up menu and follow-up confirmation modal ("Are you sure you want to delete this add-on?").
+- **Official Trailers & In-App Previews**: Integrated movie and TV show official trailers into the Details screen with on-screen preview cards, dedicated "Play Trailer" buttons, and Triangle (△) shortcut.
+- **Resume vs Restart Playback**: Added playback options prompt allowing users to choose between resuming from where they left off or restarting from the beginning (0:00).
+- **Fine-Tuned Next Video Popup**: Added settings slider to configure next episode autoplay popup duration in 1-second intervals (3s–60s).
+- **Comprehensive Subtitle Customization**: Added settings for subtitle size (Small, Normal, Large, Extra Large), text colors (Crisp White, Cinema Yellow, Electric Cyan, Light Green, Warm Gold), border/outline styles (Translucent Box, Solid Black Box, Text Outline & Shadow, Minimal), and timing delay offset (-10.0s to +10.0s in 0.1s / 100ms intervals).
+
 # Stremio PS4
 
 <img src="sce_sys/icon0.png" alt="Stremio PS4 icon" width="160">
@@ -14,10 +21,20 @@ itself.
 - **Home:**
   - Continue watching, with progress and new-episode badges.
   - Rows from your add-on catalogues.
-- **Discover:** browse any add-on catalogue as a poster grid, loading more
-  titles as you scroll. □ opens the filters: type, catalogue and genre (or
-  year).
 - **Search** across all your add-ons, with an on-screen keyboard.
+- **YouTube:** anonymous video and playlist/album search, public playlist ID
+  or URL loading, and supported on-demand playback, even before signing in to Stremio.
+  Search defaults to videos. Select the on-screen Filter key to cycle through
+  Videos (relevance), Popular videos (view count), Playlists, Videos and playlists,
+  and Playlist ID / URL. Changing filters reruns the current search.
+  Scroll near the end to load more results; search is bounded to 200 results
+  and 20 pages per type (at most 30 items per response). Repeated tokens or
+  oversized pages stop pagination rather than silently skipping results.
+  ABC changes letter case. Press L2 for the PS4 system keyboard
+  when entering a URL. Search opens a full-width result grid; press Circle
+  to edit the search, or return from an open playlist to its results.
+  Choose a playlist, then a video;
+  following entries play automatically.
 - **Library:** everything in your Stremio library as a poster grid, filtered
   by type and sorted by recently watched, name or most watched. Add or
   remove titles from their details page with △.
@@ -32,21 +49,58 @@ itself.
   - Plays MKV and MP4, H.264, HEVC (including 10-bit), AAC, AC3/E-AC3, DTS
     and more. Decoding is done in software with FFmpeg, and it handles
     1080p.
+  - The screensaver downloads a visually reviewed collection of Wikimedia
+    Commons images. Settings can disable categories or exclude individual
+    images and show their source and license. Saved images work offline; a
+    bouncing clock is shown when none are available.
   - Subtitles embedded in the video (text and Blu-ray/DVD image subtitles)
-    or from subtitle add-ons such as OpenSubtitles, grouped into one tab
-    per language.
+    or from subtitle add-ons such as OpenSubtitles.
   - Audio track selection.
-  - Aspect ratio modes: Fit, Fill (crops to fill the screen), Stretch, and
-    forced 16:9, 4:3 or 21:9.
-  - Remembers your subtitle and audio languages and the aspect ratio.
-- **Adjustable UI scale** (80–130%) in Settings, applied as you change it.
+  - Remembers your subtitle and audio languages.
+  - Optional SponsorBlock skipping for external YouTube playback; it is off by
+    default and requires explicit consent in Settings. When enabled, the app
+    queries SponsorBlock with the YouTube video ID. SponsorBlock API/database
+    data is attributed to [SponsorBlock](https://sponsor.ajay.app/) and licensed
+    under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/);
+    see its [API/database license and terms](https://github.com/ajayyy/SponsorBlock/wiki/Database-and-API-License).
+    This app includes an integration only; SponsorBlock code and its database
+    are not bundled.
 - **Synced with your account:** watch progress is saved to your Stremio
   library, so you can continue on any device.
+- **Add-on recovery:** if account add-on sync fails, previously saved local
+  add-ons remain available. Changes made while sync is unavailable are local
+  only; a locally removed add-on may reappear when account sync recovers.
+- **Appearance:** In the theme studio, select a color and press Cross to open
+  the saturation/brightness square. Use the D-pad or left stick to move,
+  L2/R2 for hue, L1/R1 for larger hue steps, and Square for fine/coarse
+  adjustment. Cross confirms the color; Circle cancels it. In the studio,
+  Square shows advanced roles, Triangle resets, R2 applies, and Circle
+  cancels. Low-contrast palettes cannot be applied; subtitles stay separate.
+  UI and Home row scales range from 70% to 105%; older saved values outside
+  that range are clamped. Display & Interface also offers centered overscan
+  presets for televisions that crop the edges.
+  The Home, Discover and Library headers recede while scrolling; navigate
+  back up to their controls. The dock reappears when focused or switching tabs.
+  Settings groups subtitles separately from playback, alongside display,
+  screensaver, storage, and account options.
+
+The screensaver only accepts exact image bytes listed in
+`src/core/curated_wallpapers.h`; it does not automatically add search results.
+To update the collection, visually review the complete image for people,
+verify its reuse license and attribution, then pin the reviewed download's hash
+and provide its source, license and any changes. Changed remote bytes are
+rejected until reviewed again.
+Cars have their own screensaver category; the Porsche 944 image is fitted
+without cropping and may have black bars on widescreen displays. Five wide
+source images are 1920 pixels across but less than 1080 pixels tall, so
+they are upscaled when filling the display.
 
 ## Requirements
 
-- A PS4 or PS4 Pro running [GoldHEN](https://github.com/GoldHEN/GoldHEN).
-  Tested on a PS4 Slim with FW 11.02.
+- A jailbroken PS4 or PS4 Pro running [GoldHEN](https://github.com/GoldHEN/GoldHEN).
+  Playback was previously tested on firmware 11.02. Firmware 5.05 has
+  reported add-on and playback failures and requires further testing; support
+  for other firmware versions has not been verified.
 - A Stremio account with add-ons that provide **torrent streams** (e.g.
   Torrentio) or **direct (HTTP/HTTPS) streams** (e.g. a debrid service).
 
@@ -66,12 +120,13 @@ itself.
 | D-pad | Move |
 | × | Select / play-pause |
 | ○ | Back |
-| L1 / R1 | Previous / next tab (Home, Discover, Search, Library, Settings); on a details page, the add-on filter; in Audio & subtitles, the subtitle language |
+| L1 / R1 | Previous / next tab (Home, Discover, Search, YouTube, Library, Add-ons, Settings); on a details page, the add-on filter |
+| □ (Stremio sign-in) | Open YouTube without signing in |
+| △ / □ / ○ (YouTube keyboard) | Space / backspace / clear query |
 | ◀ ▶ (in the player) | Seek 10 s (presses add up) |
-| ▲ (in the player) | Audio & subtitles |
-| △ (in the player) | Aspect ratio |
-| □ (in Discover) | Filters |
-| ◀ ▶ (on Settings' UI scale) | Smaller / larger; × resets to 100% |
+| ▲ / OPTIONS (in the player) | Volume / audio and subtitles |
+| ▼ (YouTube player) | Slide up related videos; ◀ ▶ choose and × plays |
+| L1 / R1 (YouTube playlist) | Previous / next playlist video |
 
 ## Limitations
 
@@ -82,8 +137,19 @@ itself.
 - **Seeders and size only show for Torrentio.** The app reads them from the
   stats line Torrentio adds to each stream; streams from other add-ons show
   their own text, without the badge.
-- **YouTube and external links** aren't supported. Streams that can't be
-  played are listed but greyed out.
+- **YouTube playback is limited** to public on-demand videos with direct
+  H.264/AAC streams up to 720p, either separate video and audio or a muxed MP4.
+  Separate streams use the FFmpeg player even if the hardware player is selected.
+  YouTube may restrict individual videos, clients, or networks; age-gated,
+  ciphered, unsupported-format and live/HLS videos remain unavailable.
+  Playlist listings load up to 5,000 entries across at most 250 pages; large
+  lists can take time to load. Private playlists and YouTube account sign-in
+  are not supported. Playlist IDs are case-sensitive.
+- **YouTube ads and sponsorships:** direct media playback is not an ad blocker.
+  SponsorBlock can skip community-reported sponsor segments only when enabled
+  with consent in Settings; the service receives the YouTube video ID and your
+  IP address. Queued lookups are cancelled when you opt out, but a request
+  already in progress cannot be recalled.
 - **Non-Latin subtitles** (Arabic, Hebrew, Persian, Chinese, Japanese,
   Korean, Hindi and other Indic scripts, Thai...) are drawn with bundled Noto
   fonts and shaped with HarfBuzz. Files in legacy encodings are converted

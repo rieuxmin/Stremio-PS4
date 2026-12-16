@@ -1,0 +1,7 @@
+The PS4 build uses OpenOrbis runtime components, including musl libc and
+the LLVM libc++, libc++abi, libunwind and compiler-rt libraries. Their
+copyright and license notices are supplied alongside this file.
+
+OpenOrbis: https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain
+musl: https://github.com/OpenOrbis/musl
+LLVM runtime: https://github.com/OpenOrbis/llvm-project

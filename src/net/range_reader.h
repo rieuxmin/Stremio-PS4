@@ -18,7 +18,7 @@
 
 class RangeReader : public ByteSource {
 public:
-	RangeReader(const std::string &url, const std::vector<std::string> &headers);
+	RangeReader(const std::string &url, const std::vector<std::string> &headers, bool reduced_buffering = false);
 	~RangeReader() override; // stops and waits for the download threads
 
 	// Connects and learns the size (blocking). False on failure; see error().
@@ -34,10 +34,11 @@ public:
 private:
 	static const int WORKERS = 4;
 	struct Worker {
-		RangeReader *reader;
-		int index;
+		RangeReader *reader = nullptr;
+		int index = 0;
 		std::atomic<bool> cancel{ false };
 		uint64_t fetching = UINT64_MAX; // guarded by mutex_
+		threads::Thread thread;
 	};
 
 	static void *thread_entry(void *worker);
@@ -46,8 +47,12 @@ private:
 	bool taken(uint64_t block) const;
 	void fail(const std::string &message);
 
+	std::string initial_url_;
+	std::vector<std::string> initial_headers_;
 	std::string url_; // after open(): the final URL (redirects resolved)
 	std::vector<std::string> headers_;
+	int worker_count_ = WORKERS;
+	uint64_t ahead_ = 24;
 	std::atomic<uint64_t> size_{ 0 };
 
 	threads::Mutex mutex_;
@@ -57,10 +62,11 @@ private:
 	uint64_t want_ = 0;         // block the reader needs (window start)
 	bool opened_ = false;
 	std::string error_;
+	int worker_exception_ = 0; // guarded by mutex_
 	Worker workers_[WORKERS];
 	std::atomic<bool> abort_{ false };
-	std::atomic<int> running_{ 0 };
 	int requests_ = 0;
 	uint64_t bytes_ = 0;
+	size_t peak_blocks_ = 0;
 	double started_ = 0;
 };

@@ -49,14 +49,25 @@ then `make -f Makefile.ps4`.
 
 ## Versions and releases
 
-The version lives in `VERSION` (`major.minor.patch`). It's shown in
-Settings, and the PS4 package's version is derived from it (`01.00` for
-1.0.x).
+The version lives in `VERSION` (`major.minor.patch`) and is shown in Settings
+and startup logs. The PS4 SFO uses a compact version field: `1.4.7` is
+displayed as `01.47` (`1.0.3` as `01.03`). Versions from `1.6.0` use an SFO
+major offset (`1.6.0` is `02.60`) to remain newer than legacy `1.5.17`
+(`01.67`). The app still displays the semantic version.
+
+For a local package with an automatically incremented patch version, run
+`./package.sh --bump`. It increments `VERSION` before building, rolling patch
+`.9` to the next minor and minor `.9` to the next major, and saves the
+package as `~/Documents/Stremio PS4 <version>.pkg`; the PS4 SFO version is
+derived from the same semantic version. The local PS4 build forces a full
+object rebuild so the version embedded in the app cannot lag behind the SFO.
+This packaging workflow requires the local OpenOrbis toolchain described above.
 
 GitHub Actions (`.github/workflows/build.yml`) builds the package on every
 push. Pushing a tag such as `v1.0.3` builds `stremio-ps4-1.0.3.pkg` (the
-version comes from the tag, not from `VERSION`) and attaches it to a GitHub
-release. To release:
+version comes from the tag, not from `VERSION`) as a workflow artifact.
+Release packages and corresponding-source and relinking materials must be
+prepared and verified together before they are attached to a release. To tag:
 
 1. Update `VERSION` to the new version and commit, so local builds match.
 2. Tag the commit you want to release (usually the latest on `main`) and
@@ -115,6 +126,11 @@ on every push. They cover:
 `build/stremio_ps4_tests <name>` runs only the tests whose name contains
 `<name>`; `TEST_VERBOSE=1` shows the app's log.
 
+When FFmpeg, Python and the HEVC/EAC3 encoders are available, the test suite
+also generates a short 1080p video and plays it through a local HTTP range
+server while downloading artwork. Allocation-failure tests exercise player,
+range-worker and image-decoder cleanup; these do not replace PS4 testing.
+
 ### Developer tools
 
 `./build.sh desktop --dev`, or CMake with `-DSTREMIO_DEV=ON`, adds tools that
@@ -142,6 +158,14 @@ readahead behaves as during playback.
 
 - **App log:** `/data/stremio_ps4.log`. Every line is flushed immediately,
   so it survives crashes.
+  Startup entries include renderer, HTTP, session, fonts and first-frame
+  timings. `startup sync` entries report library and add-on request times
+  (including queueing and main-thread callback delay), and the first nonempty
+  catalog response after board requests are queued. Catalog requests still
+  wait for both account syncs; artwork may appear later.
+  Range-worker failures report cached and peak block counts; player allocation
+  failures report frame-buffer and bitmap-subtitle byte counts. These counts
+  are not total process or GPU memory.
 - **Kernel log:** `nc <ps4-ip> 3232`, served by GoldHEN. Crash reports
   there show the exception, the thread name and the loaded system modules.
 - **System libraries:** `curl -Q DECRYPT ftp://<ps4-ip>:2121/system/common/lib/X.sprx`
@@ -178,9 +202,13 @@ and the PS4 pitfalls it works around.
 Stremio PS4 itself is licensed under the GNU GPL v3.0 ([LICENSE](LICENSE)).
 
 - **FFmpeg** is built as LGPL 2.1 (no GPL parts) and linked statically. The
-  LGPL 2.1 is compatible with the GPL v3.0. Publishing the complete source
-  of the app, as this repository does, also covers FFmpeg's relinking
-  requirement. `tools/build_ffmpeg_ps4.sh` fetches FFmpeg's source.
+  LGPL 2.1 is compatible with the GPL v3.0. Distributions must provide the
+  corresponding FFmpeg source and configuration, license and notices, and
+  the materials and instructions needed to relink the application with a
+  modified library. See `third_party/ffmpeg/NOTICE` and the materials
+  attached to the relevant release; `docs/RELINKING.md` describes the
+  1.7.1 source-and-compliance archive. `tools/build_ffmpeg_ps4.sh` fetches
+  FFmpeg's source.
 - **HarfBuzz** ([harfbuzz.github.io](https://harfbuzz.github.io)): text
   shaping, linked statically. MIT ("Old MIT") licence, Copyright © the
   HarfBuzz authors (Behdad Esfahbod, Google, Red Hat and others; full list
@@ -203,3 +231,5 @@ Stremio PS4 itself is licensed under the GNU GPL v3.0 ([LICENSE](LICENSE)).
   `src/core` is ported from [stremio-core](https://github.com/Stremio/stremio-core),
   MIT, Copyright © 2019 SmartCode OOD
   (`third_party/stremio-core/LICENSE.md`).
+- **OpenOrbis runtime:** the PS4 build statically links musl libc and LLVM
+  runtime components. Their notices are in `third_party/openorbis`.

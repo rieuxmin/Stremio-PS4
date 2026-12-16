@@ -2,9 +2,7 @@
 
 Stremio PS4 is designed for a 1920×1080 canvas viewed from across the room.
 The values below live in `src/ui/theme.h`. Every size there is the base value
-below × 1.15 (`BASE_SCALE`), which reads better on a TV, times the UI scale
-chosen in Settings (80–130%). Video subtitles keep their size at any UI
-scale.
+below × 1.15 (`UI_SCALE`), which reads better on a TV.
 
 ## Typography
 
@@ -62,10 +60,11 @@ component:
 | `avatar` | avatar | The signed-in account on Home |
 | `hints`, `kbd` | kbd | Controller hints (× Select, ○ Back, L1 / R1) |
 | `Toast` | toast + alert | Short confirmations and errors |
-| Tab bar (`tab_bar.h`) | tabs-box | The four main tabs |
+| Tab bar (`tab_bar.h`) | tabs-box | Home, Discover, Search, YouTube, Library, Add-ons, and Settings |
 | Add-on filter (`DetailsScreen::draw_filter`) | tabs-box, smaller | All / one add-on above the streams; L1 / R1 or Up from the first stream |
 | Card rows (`card.h`) | carousel | Home and Search |
 | Poster cards (`draw_poster`) | card | The Library grid: artwork, caption below |
+| YouTube search keys and result cards | input, card | Anonymous video search and supported on-demand playback |
 
 ## Focus
 

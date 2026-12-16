@@ -1,7 +1,9 @@
 #include "renderer.h"
 
 #include "../platform/platform.h"
+#include "../ui/theme.h"
 #include "font.h"
+#include "text_opacity.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,12 +18,25 @@ Color mix(const Color &a, const Color &b, float t) {
 }
 
 Texture make_texture(int width, int height, const uint8_t *rgba) {
+	if (width <= 0 || height <= 0 || !rgba) {
+		return Texture();
+	}
+	while (glGetError() != GL_NO_ERROR) {}
 	Texture t;
 	t.width = width;
 	t.height = height;
 	glGenTextures(1, &t.id);
+	if (!t.id) {
+		return Texture();
+	}
 	glBindTexture(GL_TEXTURE_2D, t.id);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	const GLenum err = glGetError();
+	if (err != GL_NO_ERROR) {
+		platform::log("renderer: glTexImage2D(%dx%d) failed: 0x%X", width, height, (unsigned)err);
+		glDeleteTextures(1, &t.id);
+		return Texture();
+	}
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -41,10 +56,24 @@ bool Renderer::load(Program &p, const char *fragment) {
 	p.fill_color = glGetUniformLocation(p.id, "fillColor");
 	p.texture = glGetUniformLocation(p.id, "texture");
 	p.alpha = glGetUniformLocation(p.id, "alpha");
+	const GLint pos = glGetAttribLocation(p.id, "aPosition");
+	const GLint tex = glGetAttribLocation(p.id, "aTextureCoord");
+	p.pos_loc = pos >= 0 ? pos : 0;
+	p.tex_loc = tex >= 0 ? tex : 1;
+	if (pos != 0 || tex != 1) {
+		platform::log("renderer: %s attrib locs pos=%d tex=%d", fragment, (int)pos, (int)tex);
+	}
+	platform::log("renderer: %s prog=%u pos=%d tex=%d uM=%d uVP=%d fill=%d samp=%d alpha=%d",
+			fragment, (unsigned)p.id, (int)pos, (int)tex, (int)p.m_matrix, (int)p.vp_matrix,
+			(int)p.fill_color, (int)p.texture, (int)p.alpha);
 	static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	glUseProgram(p.id);
-	glUniformMatrix4fv(p.m_matrix, 1, GL_FALSE, identity);
-	glUniformMatrix4fv(p.vp_matrix, 1, GL_FALSE, identity);
+	if (p.m_matrix >= 0) {
+		glUniformMatrix4fv(p.m_matrix, 1, GL_FALSE, identity);
+	}
+	if (p.vp_matrix >= 0) {
+		glUniformMatrix4fv(p.vp_matrix, 1, GL_FALSE, identity);
+	}
 	if (p.texture >= 0) {
 		glUniform1i(p.texture, 0);
 	}
@@ -54,42 +83,101 @@ bool Renderer::load(Program &p, const char *fragment) {
 bool Renderer::init(int logical_width, int logical_height) {
 	width_ = logical_width;
 	height_ = logical_height;
+	while (glGetError() != GL_NO_ERROR) {}
 	if (!load(programs_[SOLID], "swordfish/fpSolidColor.frag") || !load(programs_[IMAGE], "swordfish/fpAlphaTexture.frag") ||
 			!load(programs_[MASK], "swordfish/fpAlphaColor.frag")) {
 		platform::log("renderer: shader programs failed to load");
 		return false;
 	}
+	const GLenum err = glGetError();
+	if (err != GL_NO_ERROR) {
+		platform::log("renderer: GL error during init: 0x%X", (unsigned)err);
+	}
 
-	transforms_.push_back(Transform{ 0, 0, 1, 1 });
-	batch_.reserve(6 * 2048);
+	transforms_.push_back(Transform{ 0, 0, 1, 1, 0 });
+	batch_.reserve(6 * 4096);
 	return true;
 }
 
 void Renderer::begin_frame(const Color &clear) {
 	backdrop_ = clear;
+	vp_x_ = 0;
+	vp_y_ = 0;
+	vp_w_ = (float)width_;
+	vp_h_ = (float)height_;
+	theme::display_viewport_box((float)width_, (float)height_, vp_x_, vp_y_, vp_w_, vp_h_);
 	int vx, vy, vw, vh;
 	platform::viewport(vx, vy, vw, vh);
 	glViewport(vx, vy, vw, vh);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_CULL_FACE);
+	glDisable(GL_SCISSOR_TEST);
 	glEnable(GL_BLEND);
-	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glClearColor(0, 0, 0, 1);
-	glClear(GL_COLOR_BUFFER_BIT); // letterbox bars (desktop)
+	glClear(GL_COLOR_BUFFER_BIT); // letterbox bars (desktop) and black backdrop (player)
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 	draw_calls_ = 0;
-	rect(0, 0, (float)width_, (float)height_, clear);
+	if (clear.r > 0.001f || clear.g > 0.001f || clear.b > 0.001f) {
+		rect(0, 0, (float)width_, (float)height_, clear);
+		vertical_fade(0, 0, (float)width_, theme::S(460), theme::PRIMARY, 0.095f, 0.0f);
+		vertical_fade(0, (float)height_ - theme::S(340), (float)width_, theme::S(340), theme::SECONDARY, 0.0f, 0.055f);
+	}
 }
 
 void Renderer::end_frame() {
+	const float vx = vp_x_, vy = vp_y_, vw = vp_w_, vh = vp_h_;
+	if (vx > 0.5f || vy > 0.5f) {
+		raw_coords_ = true;
+		const Color black{ 0, 0, 0, 1 };
+		if (vx > 0.5f) {
+			rect(0, 0, vx, (float)height_, black);
+			rect(vx + vw, 0, (float)width_ - (vx + vw), (float)height_, black);
+		}
+		if (vy > 0.5f) {
+			rect(0, 0, (float)width_, vy, black);
+			rect(0, vy + vh, (float)width_, (float)height_ - (vy + vh), black);
+		}
+		raw_coords_ = false;
+	}
 	flush();
 	last_draw_calls_ = draw_calls_;
+	static bool first_frame = true;
+	if (first_frame) {
+		first_frame = false;
+		platform::log("renderer: frame 1 draw_calls=%d gl=0x%X", draw_calls_, (unsigned)glGetError());
+	}
+}
+
+void Renderer::begin_clip(float x, float y, float w, float h) {
+	flush();
+	int vx, vy, vw, vh;
+	platform::viewport(vx, vy, vw, vh);
+	const float left = vp_x_ + x * vp_w_ / width_;
+	const float right = vp_x_ + (x + w) * vp_w_ / width_;
+	const float top = vp_y_ + y * vp_h_ / height_;
+	const float bottom = vp_y_ + (y + h) * vp_h_ / height_;
+	const int sx = vx + (int)std::floor(left * vw / width_);
+	const int ex = vx + (int)std::ceil(right * vw / width_);
+	const int sy = vy + (int)std::floor((height_ - bottom) * vh / height_);
+	const int ey = vy + (int)std::ceil((height_ - top) * vh / height_);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(sx, sy, std::max(0, ex - sx), std::max(0, ey - sy));
+}
+
+void Renderer::end_clip() {
+	flush();
+	glDisable(GL_SCISSOR_TEST);
 }
 
 // --- transforms -------------------------------------------------------------
 
-void Renderer::push(float cx, float cy, float scale, float opacity) {
+void Renderer::push(float cx, float cy, float scale, float opacity, float mask_cutoff) {
 	// Nested transforms compose: transform_point applies the innermost first.
-	transforms_.push_back(Transform{ cx, cy, scale, transforms_.back().opacity * opacity });
+	const Transform &parent = transforms_.back();
+	transforms_.push_back(Transform{ cx, cy, scale, parent.opacity * opacity,
+			std::max(parent.mask_cutoff, mask_cutoff) });
 }
 
 void Renderer::pop() {
@@ -116,20 +204,26 @@ void Renderer::flush() {
 	if (p.alpha >= 0) {
 		glUniform1f(p.alpha, batch_color_.a);
 	}
-	glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), &batch_[0].x);
-	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &batch_[0].u);
-	glEnableVertexAttribArray(0);
-	glEnableVertexAttribArray(1);
+	const GLuint pos_attr = (GLuint)p.pos_loc;
+	const GLuint tex_attr = (GLuint)p.tex_loc;
+	glVertexAttribPointer(pos_attr, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), &batch_[0].x);
+	glVertexAttribPointer(tex_attr, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), &batch_[0].u);
+	glEnableVertexAttribArray(pos_attr);
+	glEnableVertexAttribArray(tex_attr);
 	glDrawArrays(GL_TRIANGLES, 0, (GLsizei)batch_.size());
 	batch_.clear();
 	draw_calls_++;
 }
 
 void Renderer::transform_point(float &x, float &y) const {
-	for (size_t i = transforms_.size(); i-- > 0;) {
-		const Transform &t = transforms_[i];
-		x = t.cx + (x - t.cx) * t.scale;
-		y = t.cy + (y - t.cy) * t.scale;
+	if (!raw_coords_) {
+		for (size_t i = transforms_.size(); i-- > 0;) {
+			const Transform &t = transforms_[i];
+			x = t.cx + (x - t.cx) * t.scale;
+			y = t.cy + (y - t.cy) * t.scale;
+		}
+		x = vp_x_ + (x / (float)width_) * vp_w_;
+		y = vp_y_ + (y / (float)height_) * vp_h_;
 	}
 }
 
@@ -215,9 +309,12 @@ void Renderer::rect(float x, float y, float w, float h, const Color &c) {
 
 void Renderer::mask_quad(GLuint texture, float x, float y, float w, float h, float u0, float v0, float u1, float v1,
 		const Color &c) {
+	const float text_opacity = render::mask_text_opacity(
+			transforms_.back().opacity, transforms_.back().mask_cutoff);
+	if (text_opacity <= 0.0f) return;
 	// fpAlphaColor ignores fillColor's alpha, so translucent text is drawn
 	// opaque, pre-blended toward the backdrop (identical on solid backgrounds).
-	const float a = c.a * transforms_.back().opacity;
+	const float a = c.a * text_opacity;
 	Color blended = a >= 0.999f ? c : mix(backdrop_, c, a);
 	blended.a = 1;
 	quad(MASK, texture, blended, x, y, w, h, u0, v0, u1, v1);
@@ -249,6 +346,14 @@ void Renderer::round_corners(float x, float y, float w, float h, float radius, c
 	corner_fan(x + r, y + h - r, r, 3, false, background);
 }
 
+void Renderer::image(const Texture &t, float x, float y, float w, float h, float alpha) {
+	if (!t.valid() || w <= 0 || h <= 0) {
+		return;
+	}
+	const float shown = (float)t.picture_width() / t.width;
+	quad(IMAGE, t.id, Color{ 1, 1, 1, alpha }, x, y, w, h, 0, 0, shown, 1);
+}
+
 void Renderer::image_cover(const Texture &t, float x, float y, float w, float h, float alpha) {
 	if (!t.valid() || w <= 0 || h <= 0) {
 		return;
@@ -267,14 +372,6 @@ void Renderer::image_cover(const Texture &t, float x, float y, float w, float h,
 	}
 	const float shown = (float)t.picture_width() / t.width; // padding columns stay off screen
 	quad(IMAGE, t.id, Color{ 1, 1, 1, alpha }, x, y, w, h, u0 * shown, v0, u1 * shown, v1);
-}
-
-void Renderer::image_stretch(const Texture &t, float x, float y, float w, float h) {
-	if (!t.valid() || w <= 0 || h <= 0) {
-		return;
-	}
-	const float shown = (float)t.picture_width() / t.width; // padding columns stay off screen
-	quad(IMAGE, t.id, Color{ 1, 1, 1, 1 }, x, y, w, h, 0, 0, shown, 1);
 }
 
 // A 1x256 texture: rgb = the fade colour, alpha = 0..1 top to bottom.

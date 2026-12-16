@@ -2,13 +2,14 @@
 
 #include "../platform/platform.h"
 #include "../platform/threads.h"
-
-#include <deque>
+#include <exception>
+#include <list>
+#include <new>
 
 namespace http {
 namespace {
 
-const size_t WORKER_STACK = 1024 * 1024; // libSceHttp needs a large stack
+const size_t WORKER_STACK = 2 * 1024 * 1024; // 2 MiB stack for libSceHttp + TLS + JSON/image decoding
 
 struct Job {
 	Request request;
@@ -19,27 +20,59 @@ struct Job {
 
 threads::Mutex g_mutex;
 threads::CondVar g_cond;
-std::deque<std::shared_ptr<Job>> g_queue;
-std::deque<std::shared_ptr<Job>> g_done;
+std::list<std::shared_ptr<Job>> g_queue;
+std::list<std::shared_ptr<Job>> g_done;
 bool g_started = false;
 
 void *worker(void *) {
 	for (;;) {
-		std::shared_ptr<Job> job;
+		std::list<std::shared_ptr<Job>> active;
 		{
 			threads::Lock lock(g_mutex);
 			while (g_queue.empty()) {
 				g_cond.wait(g_mutex);
 			}
-			job = g_queue.front();
-			g_queue.pop_front();
+			active.splice(active.begin(), g_queue, g_queue.begin());
 		}
-		job->response = perform(job->request);
-		if (job->on_worker) {
-			job->on_worker(job->response);
+		const std::shared_ptr<Job> &job = active.front();
+		try {
+			if (job->request.cancellation && !job->request.cancellation->try_start()) {
+				job->response.error = "cancelled";
+			} else if (job->request.url.rfind("cache://", 0) == 0) {
+				job->response.status = 200;
+			} else {
+				job->response = perform(job->request);
+			}
+			if (job->request.cancellation && job->request.cancellation->cancelled()) {
+				job->response.status = 0;
+				job->response.error = "cancelled";
+				std::string().swap(job->response.body);
+				job->response.payload.reset();
+			}
+			if (job->on_worker) {
+				job->on_worker(job->response);
+			}
+		} catch (const std::bad_alloc &) {
+			platform::log("http: worker allocation failure");
+			std::string().swap(job->response.body);
+			job->response.payload.reset();
+			job->response.status = 0;
+			try { job->response.error = "Out of memory"; } catch (...) {}
+		} catch (const std::exception &e) {
+			platform::log("http: worker exception: %s", e.what());
+			std::string().swap(job->response.body);
+			job->response.payload.reset();
+			job->response.status = 0;
+			try { job->response.error = "HTTP worker failed"; } catch (...) {}
+		} catch (...) {
+			platform::log("http: unknown worker exception");
+			std::string().swap(job->response.body);
+			job->response.payload.reset();
+			job->response.status = 0;
+			try { job->response.error = "HTTP worker failed"; } catch (...) {}
 		}
 		threads::Lock lock(g_mutex);
-		g_done.push_back(job);
+		g_done.splice(g_done.end(), active);
 	}
 	return nullptr;
 }
@@ -70,18 +103,23 @@ void send(const Request &request, Callback on_done, Callback on_worker) {
 	job->on_done = std::move(on_done);
 	job->on_worker = std::move(on_worker);
 	threads::Lock lock(g_mutex);
-	g_queue.push_back(job);
+	auto it = g_queue.begin();
+	while (it != g_queue.end() && (*it)->request.priority >= job->request.priority) {
+		++it;
+	}
+	g_queue.insert(it, job);
 	g_cond.notify_one();
 }
 
-void get(const std::string &url, Callback on_done, Callback on_worker) {
+void get(const std::string &url, Callback on_done, Callback on_worker, int priority) {
 	Request r;
 	r.url = url;
+	r.priority = priority;
 	send(r, std::move(on_done), std::move(on_worker));
 }
 
 void poll() {
-	std::deque<std::shared_ptr<Job>> done;
+	std::list<std::shared_ptr<Job>> done;
 	{
 		threads::Lock lock(g_mutex);
 		done.swap(g_done);

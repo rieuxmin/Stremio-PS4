@@ -1,0 +1,12 @@
+This application uses FFmpeg, https://ffmpeg.org/, under the GNU Lesser
+General Public License, version 2.1 or later. A copy is provided as
+LGPL-2.1.txt in the PS4 package and as third_party/ffmpeg/COPYING.LGPLv2.1
+in the source. The PS4 release links FFmpeg statically.
+FFmpeg is copyright its developers and contributors.
+The accompanying source and relinking materials are available with the
+release at https://github.com/rieuxmin/Stremio-PS4/releases.
+
+FFmpeg contains code from the Independent JPEG Group. This software is based
+in part on the work of the Independent JPEG Group. The copyright and warranty
+notices and upstream modification history are in the accompanying FFmpeg
+source, including libavcodec/jrevdct.c, jfdctfst.c and jfdctint_template.c.

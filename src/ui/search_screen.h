@@ -17,7 +17,7 @@ public:
 	void draw(Renderer &r) override;
 
 private:
-	enum Area { KEYBOARD, RESULTS, BAR };
+	enum Area { FILTER, KEYBOARD, RESULTS, BAR };
 	struct Key {
 		std::string label, text; // text typed; "" for the special keys
 		int col, row, span;
@@ -28,12 +28,15 @@ private:
 	void press_key(const Key &k);
 	void move_keyboard(int dx, int dy);
 	void move_results(int dx, int dy);
+	void toggle_filter();
 	void rebuild_rows();
 
 	Fonts &fonts_;
 	Navigator &navigator_;
 	tabs::TabBar bar_{ tabs::SEARCH };
 	Area area_ = KEYBOARD;
+	Area prev_area_ = KEYBOARD;
+	float filter_focus_ = 0;
 	std::vector<Key> keys_;
 	int key_ = 0;
 	std::string query_;
@@ -42,5 +45,7 @@ private:
 	int row_ = 0;
 	float content_scroll_ = 0;
 	int seen_search_rev_ = -1;
+	int seen_profile_rev_ = -1;
+	int seen_kids_scan_rev_ = -1;
 	float cursor_time_ = 0;
 };

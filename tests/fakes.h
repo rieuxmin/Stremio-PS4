@@ -5,6 +5,7 @@
 
 #include "../src/net/http.h"
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <string>
@@ -13,6 +14,7 @@
 namespace fake {
 
 extern std::map<std::string, std::string> files; // path -> contents
+extern bool fail_writes;
 extern double now;                               // platform::now()
 extern int64_t unix_time;                        // platform::unix_time()
 
@@ -21,6 +23,7 @@ extern std::function<http::Response(const http::Request &)> handler;
 extern std::vector<http::Request> requests; // every request sent, in order
 
 void reset();
+void settle_one(std::size_t index = 0);
 // Delivers the answers to everything sent so far (http::poll), repeatedly
 // until no new requests appear.
 void settle();

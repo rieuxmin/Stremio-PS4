@@ -1,5 +1,9 @@
 # Build outputs
 /build/
 /build_ps4/
+/build_ps4_tlsfix/
 /ffmpeg_ps4/
 /harfbuzz_ps4/
+
+# Local session notes contain machine-specific paths.
+/NEW_CHAT_HANDOFF.md

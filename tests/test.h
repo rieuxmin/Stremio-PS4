@@ -49,11 +49,20 @@ inline std::string show(const char *v) {
 
 #define CHECK_EQ(actual, expected)                                                                          \
 	do {                                                                                                    \
-		const auto &a_ = (actual);                                                                          \
-		const auto &e_ = (expected);                                                                        \
+		const auto a_ = (actual);                                                                            \
+		const auto e_ = (expected);                                                                          \
 		if (!(a_ == e_)) {                                                                                  \
 			test::fail(__FILE__, __LINE__, #actual " == " #expected ": got " + test::show(a_) + ", expected " + \
 					test::show(e_));                                                                       \
+		}                                                                                                   \
+	} while (0)
+
+#define CHECK_NE(actual, expected)                                                                          \
+	do {                                                                                                    \
+		const auto a_ = (actual);                                                                            \
+		const auto e_ = (expected);                                                                          \
+		if (a_ == e_) {                                                                                     \
+			test::fail(__FILE__, __LINE__, #actual " != " #expected ": got " + test::show(a_));              \
 		}                                                                                                   \
 	} while (0)
 

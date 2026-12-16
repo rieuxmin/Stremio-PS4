@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 
 #if defined(STREMIO_PS4)
 #include <stdint.h>
@@ -45,11 +46,14 @@ private:
 
 inline bool start(void *(*entry)(void *), void *arg, size_t stack_size, const char *name) {
 	OrbisPthreadAttr attr;
-	scePthreadAttrInit(&attr);
+	if (scePthreadAttrInit(&attr) != 0) return false;
 	scePthreadAttrSetstacksize(&attr, stack_size);
 	OrbisPthread thread;
 	const int rc = scePthreadCreate(&thread, &attr, entry, arg, name);
 	scePthreadAttrDestroy(&attr);
+	if (rc == 0) {
+		scePthreadDetach(thread);
+	}
 	return rc == 0;
 }
 
@@ -80,8 +84,12 @@ private:
 };
 
 inline bool start(void *(*entry)(void *), void *arg, size_t /*stack_size*/, const char * /*name*/) {
-	std::thread(entry, arg).detach();
-	return true;
+	try {
+		std::thread(entry, arg).detach();
+		return true;
+	} catch (...) {
+		return false;
+	}
 }
 
 #endif
@@ -94,5 +102,127 @@ public:
 private:
 	Mutex &m_;
 };
+
+// Joinable worker thread backed by a detached pthread + CondVar completion state
+// on PS4 (avoids leaked unresolved kernel thread handles and busy-wait polling),
+// and std::thread on desktop.
+class Thread {
+public:
+	Thread() = default;
+	~Thread() { join(); }
+	Thread(const Thread &) = delete;
+	Thread &operator=(const Thread &) = delete;
+	Thread(Thread &&) noexcept = default;
+	Thread &operator=(Thread &&other) noexcept {
+		if (this != &other) {
+			join();
+			state_ = std::move(other.state_);
+#if !defined(STREMIO_PS4)
+			t_ = std::move(other.t_);
+#endif
+		}
+		return *this;
+	}
+
+	bool start(void *(*entry)(void *), void *arg, size_t stack_size, const char *name) {
+		join();
+#if defined(STREMIO_PS4)
+		std::shared_ptr<State> state;
+		std::shared_ptr<State> *ctx = nullptr;
+		try {
+			state = std::make_shared<State>();
+			ctx = new std::shared_ptr<State>(state);
+		} catch (...) {
+			return false;
+		}
+		state->entry = entry;
+		state->arg = arg;
+		OrbisPthreadAttr attr;
+		if (scePthreadAttrInit(&attr) != 0) {
+			delete ctx;
+			return false;
+		}
+		scePthreadAttrSetstacksize(&attr, stack_size);
+		OrbisPthread thread;
+		const int rc = scePthreadCreate(&thread, &attr, &Thread::trampoline, ctx, name);
+		scePthreadAttrDestroy(&attr);
+		if (rc != 0) {
+			delete ctx;
+			return false;
+		}
+		scePthreadDetach(thread);
+		state_ = std::move(state);
+		return true;
+#else
+		(void)stack_size;
+		(void)name;
+		try {
+			t_ = std::thread(entry, arg);
+			return true;
+		} catch (...) {
+			return false;
+		}
+#endif
+	}
+
+	void join() {
+#if defined(STREMIO_PS4)
+		if (!state_) return;
+		{
+			Lock lock(state_->mutex);
+			while (!state_->finished) state_->cv.wait(state_->mutex);
+		}
+		state_.reset();
+#else
+		if (t_.joinable()) t_.join();
+#endif
+	}
+
+	bool joinable() const {
+#if defined(STREMIO_PS4)
+		return state_ != nullptr;
+#else
+		return t_.joinable();
+#endif
+	}
+
+private:
+#if defined(STREMIO_PS4)
+	struct State {
+		Mutex mutex;
+		CondVar cv;
+		bool finished = false;
+		void *(*entry)(void *) = nullptr;
+		void *arg = nullptr;
+	};
+	static void *trampoline(void *p) {
+		std::shared_ptr<State> state;
+		{
+			std::unique_ptr<std::shared_ptr<State>> ctx(static_cast<std::shared_ptr<State> *>(p));
+			state = *ctx;
+		}
+		struct DoneGuard {
+			std::shared_ptr<State> &s;
+			~DoneGuard() {
+				Lock lock(s->mutex);
+				s->finished = true;
+				s->cv.notify_all();
+			}
+		} guard{ state };
+		return state->entry(state->arg);
+	}
+	std::shared_ptr<State> state_;
+#else
+	struct State {};
+	std::shared_ptr<State> state_;
+	std::thread t_;
+#endif
+};
+
+// Shared mutex for FFmpeg avcodec_open2 / avcodec_free_context across video decode and WebP image worker threads.
+inline Mutex &codec_mutex() {
+	static Mutex m;
+	return m;
+}
 
 } // namespace threads

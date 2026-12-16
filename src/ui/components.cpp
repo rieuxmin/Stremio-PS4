@@ -1,7 +1,20 @@
 #include "components.h"
 
+#include "../core/color_contrast.h"
+#include "../platform/platform.h"
+#include "screen.h"
+
 #include <algorithm>
 #include <cmath>
+
+void Fonts::apply_scale() {
+	page_header.set_size(theme::SIZE_PAGE_HEADER);
+	section.set_size(theme::SIZE_SECTION_HEADER);
+	card_title.set_size(theme::SIZE_CARD_TITLE);
+	body.set_size(theme::SIZE_BODY);
+	small.set_size(theme::SIZE_SMALL);
+	subtitle.set_size(theme::subtitle_pixel_size());
+}
 
 namespace ui {
 
@@ -26,6 +39,17 @@ float cap_width(Font &font, const std::string &key) {
 float hint_gap(Font &font) {
 	return font.size() * 1.4f;
 }
+
+uint32_t color_hex(const Color &color) {
+	return color_contrast::rgb_hex(color.r, color.g, color.b);
+}
+
+Color readable_badge_text(const Color &bg, const Color &fg) {
+	const Color surface = mix(theme::BASE_200, bg, std::clamp(bg.a, 0.0f, 1.0f));
+	const uint32_t surface_hex = color_hex(surface);
+	if (color_contrast::ratio(color_hex(fg), surface_hex) >= 4.5) return fg;
+	return rgb(color_contrast::best_text(surface_hex));
+}
 } // namespace
 
 float approach(float current, float target, double dt) {
@@ -44,14 +68,13 @@ void begin_focus(Renderer &r, float x, float y, float w, float h, float radius, 
 		const Color &ring) {
 	r.push(x + w / 2, y + h / 2, 1.0f + (scale - 1.0f) * focus, 1.0f);
 	if (focus > 0.02f) {
-		const float t = theme::focus_ring();
+		const float t = theme::FOCUS_RING;
 		r.rounded_rect(x - t, y - t, w + 2 * t, h + 2 * t, radius + t, ring.with_alpha(focus));
 	}
 }
 
 void end_focus(Renderer &r, float x, float y, float w, float h, float radius, float focus, const Color &behind) {
-	const float opacity = theme::ALPHA_UNFOCUSED + (1.0f - theme::ALPHA_UNFOCUSED) * focus;
-	if (opacity < 0.999f) r.rounded_rect(x, y, w, h, radius, behind.with_alpha(1.0f - opacity));
+	(void)x; (void)y; (void)w; (void)h; (void)radius; (void)focus; (void)behind;
 	r.pop();
 }
 
@@ -61,18 +84,16 @@ float chip_width(Font &font, const std::string &label) {
 
 void chip(Renderer &r, Font &font, const std::string &label, float x, float y, float w, float h, bool active,
 		float focus, const Color &behind) {
-	const float R = theme::radius_selector();
+	(void)behind;
+	const float R = theme::RADIUS_SELECTOR;
 	begin_focus(r, x, y, w, h, R, focus, theme::FOCUS_SCALE, active ? theme::SECONDARY : theme::PRIMARY);
-	r.rounded_rect(x, y, w, h, R, active ? theme::PRIMARY : mix(theme::BASE_200, theme::BASE_300, focus));
-	// (Opaque: translucent text would be blended toward the backdrop, not the chip.)
-	const Color muted = mix(theme::BASE_200, theme::BASE_CONTENT, theme::ALPHA_UNFOCUSED);
-	const Color fg = active ? theme::PRIMARY_CONTENT : mix(muted, theme::BASE_CONTENT, focus);
-	r.text(font, label, x + (w - font.measure(label)) / 2, centred_baseline(font, y + h / 2), fg);
-	if (active) {
-		end_focus(r, x, y, w, h, R, focus, behind);
-	} else {
-		r.pop(); // inactive chips are dimmed by their muted label
-	}
+	const Color surface = active ? theme::BASE_300 : mix(theme::BASE_200, theme::BASE_300, focus);
+	glass_panel(r, x, y, w, h, R, surface, active ? 0.92f : 0.70f,
+			active ? theme::PRIMARY : theme::BASE_300);
+	const Color fg = theme::BASE_CONTENT;
+	const std::string fit = font.ellipsize(label, std::max(0.0f, w - font.size() * 1.1f));
+	r.text(font, fit, x + (w - font.measure(fit)) / 2, centred_baseline(font, y + h / 2), fg);
+	r.pop();
 }
 
 float badge_height(Font &font) {
@@ -85,8 +106,8 @@ float badge_width(Font &font, const std::string &text) {
 
 float badge(Renderer &r, Font &font, const std::string &text, float x, float y, const Color &bg, const Color &fg) {
 	const float w = badge_width(font, text), h = badge_height(font);
-	r.rounded_rect(x, y, w, h, theme::radius_selector(), bg);
-	r.text(font, text, x + font.size() * 0.6f, centred_baseline(font, y + h / 2), fg);
+	r.rounded_rect(x, y, w, h, theme::RADIUS_SELECTOR, bg);
+	r.text(font, text, x + font.size() * 0.6f, centred_baseline(font, y + h / 2), readable_badge_text(bg, fg));
 	return w;
 }
 
@@ -94,6 +115,19 @@ void progress(Renderer &r, float x, float y, float w, float h, float value, floa
 	r.rounded_rect(x, y, w, h, h / 2, theme::BASE_CONTENT.with_alpha(0.25f * alpha));
 	value = std::clamp(value, 0.0f, 1.0f);
 	if (value > 0) r.rounded_rect(x, y, std::max(h, w * value), h, h / 2, theme::PRIMARY.with_alpha(alpha));
+}
+
+void glass_panel(Renderer &r, float x, float y, float w, float h, float radius, const Color &tint,
+		float opacity, const Color &rim) {
+	const float bw = S(1.5f);
+	r.rounded_rect(x - bw, y - bw, w + 2 * bw, h + 2 * bw, radius + bw,
+			mix(rim, rgb(0xFFFFFF), 0.16f).with_alpha(0.65f * opacity));
+	r.rounded_rect(x, y, w, h, radius, tint.with_alpha(opacity));
+	if (h > S(24) && w > S(24)) {
+		const float inset = std::min(radius * 0.55f, w * 0.25f);
+		r.vertical_fade(x + inset, y + S(1), std::max(1.0f, w - 2 * inset), std::min(S(26), h * 0.35f),
+				rgb(0xFFFFFF), 0.08f * opacity, 0.0f);
+	}
 }
 
 void status(Renderer &r, float cx, float cy, const Color &c) {
@@ -155,13 +189,25 @@ void Toast::draw(Renderer &r, Font &font, float cx, float y) const {
 	const Color tone = error_ ? theme::ERROR : theme::ACCENT;
 	const float pad = font.size() * 0.9f, dot = S(12);
 	const float h = font.size() * 2.2f;
-	const float w = pad + dot + font.size() * 0.6f + font.measure(text_) + pad;
+	const std::string fit = font.ellipsize(text_, 1920.0f - S(80));
+	const float w = pad + dot + font.size() * 0.6f + font.measure(fit) + pad;
 	const float x = cx - w / 2;
 	r.push(cx, y, 1.0f, std::min(1.0f, time_ / TOAST_FADE));
-	r.rounded_rect(x, y, w, h, theme::radius_field(), mix(theme::BASE_200, tone, 0.18f));
+	r.rounded_rect(x, y, w, h, theme::RADIUS_FIELD, mix(theme::BASE_200, tone, 0.18f));
 	status(r, x + pad + dot / 2, y + h / 2, tone);
-	r.text(font, text_, x + pad + dot + font.size() * 0.6f, centred_baseline(font, y + h / 2), theme::BASE_CONTENT);
+	r.text(font, fit, x + pad + dot + font.size() * 0.6f, centred_baseline(font, y + h / 2), theme::BASE_CONTENT);
 	r.pop();
+}
+
+float kids_badge_width(Font &font, int max_age) {
+	return badge_width(font, max_age <= 7 ? "KIDS 7+" : "KIDS");
+}
+
+float draw_kids_badge(Renderer &r, Font &font, int max_age, float x, float y) {
+	const std::string label = max_age <= 7 ? "KIDS 7+" : "KIDS";
+	const Color bg = max_age <= 7 ? rgb(0x28C7B7) : rgb(0x38BBD1);
+	const Color fg = rgb(0x06141A);
+	return badge(r, font, label, x, y, bg, fg);
 }
 
 } // namespace ui

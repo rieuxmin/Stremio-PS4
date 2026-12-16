@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
 		c.fn();
 		run++;
 		printf("%s %s\n", test::g_failures == before ? "ok  " : "FAIL", c.name);
+		fflush(stdout);
 	}
 	printf("\n%d tests, %d failed checks\n", run, test::g_failures);
 	return test::g_failures == 0 && run > 0 ? 0 : 1;

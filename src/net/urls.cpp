@@ -18,6 +18,27 @@ void authority(const std::string &url, size_t &from, size_t &to) {
 	if (to == std::string::npos) to = url.size();
 }
 
+bool is_loopback_ipv4(const std::string &host) {
+	size_t start = 0;
+	unsigned first = 0;
+	for (int i = 0; i < 4; i++) {
+		const size_t end = host.find('.', start);
+		if ((i < 3 && end == std::string::npos) || (i == 3 && end != std::string::npos)) return false;
+		const size_t stop = end == std::string::npos ? host.size() : end;
+		if (stop == start) return false;
+		unsigned octet = 0;
+		for (size_t j = start; j < stop; j++) {
+			const unsigned char c = (unsigned char)host[j];
+			if (!isdigit(c)) return false;
+			octet = octet * 10 + (unsigned)(c - '0');
+			if (octet > 255) return false;
+		}
+		if (i == 0) first = octet;
+		start = stop + 1;
+	}
+	return first == 127;
+}
+
 } // namespace
 
 std::string origin(const std::string &url) {
@@ -27,6 +48,24 @@ std::string origin(const std::string &url) {
 	const size_t at = host.rfind('@');
 	if (at != std::string::npos) host.erase(0, at + 1);
 	return lower(url.substr(0, from) + host);
+}
+
+bool is_loopback(const std::string &url) {
+	size_t from, to;
+	authority(url, from, to);
+	std::string host = url.substr(from, to - from);
+	const size_t at = host.rfind('@');
+	if (at != std::string::npos) host.erase(0, at + 1);
+	host = lower(host);
+
+	if (!host.empty() && host.front() == '[') {
+		const size_t close = host.find(']');
+		return close != std::string::npos && host.substr(1, close - 1) == "::1" &&
+				(close + 1 == host.size() || host[close + 1] == ':');
+	}
+	const size_t port = host.rfind(':');
+	if (port != std::string::npos) host.erase(port);
+	return host == "localhost" || host == "localhost." || is_loopback_ipv4(host);
 }
 
 bool is_credential_header(const std::string &header) {

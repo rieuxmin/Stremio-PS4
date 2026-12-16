@@ -1,7 +1,7 @@
 // Asynchronous HTTP: requests run on worker threads; completion callbacks run
-// on the main thread from poll(). Redirects are followed, without the
-// credential headers when they lead to another origin (see urls.h). TLS certificates are
-// verified (the Stremio auth key travels over these connections).
+// on the main thread from poll(). Redirects are followed by default, without
+// credential headers across origins (see urls.h), and may be disabled per
+// request. TLS verification policy is backend-specific.
 #pragma once
 
 #include <atomic>
@@ -13,12 +13,26 @@
 
 namespace http {
 
+// Shared by related requests so consent can cancel every queued transfer.
+// A transfer already started cannot be recalled; its response is discarded.
+struct CancellationToken {
+	std::atomic<bool> cancelled_{ false };
+
+	bool try_start() const { return !cancelled(); }
+	void cancel() { cancelled_.store(true, std::memory_order_release); }
+	bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+};
+
 struct Request {
 	std::string method = "GET";
 	std::string url;
 	std::vector<std::string> headers; // "Name: value"
 	std::string body;
+	bool allow_redirects = true;
+	std::shared_ptr<CancellationToken> cancellation;
 	size_t max_body = 32 * 1024 * 1024; // larger responses fail ("Response too large")
+	int priority = 0; // higher values run ahead of background/artwork requests
+	int timeout_sec = 0; // 0 = platform default (connect 8-10s, total/recv 20-30s)
 };
 
 struct Response {
@@ -39,7 +53,7 @@ bool init(int workers);
 void send(const Request &request, Callback on_done, Callback on_worker = nullptr);
 
 // GET `url` (see send).
-void get(const std::string &url, Callback on_done, Callback on_worker = nullptr);
+void get(const std::string &url, Callback on_done, Callback on_worker = nullptr, int priority = 0);
 
 // Runs finished callbacks. Call once per frame on the main thread.
 void poll();
@@ -65,5 +79,11 @@ public:
 	virtual std::string url() const = 0;
 };
 std::unique_ptr<RangeConnection> open_range(const std::string &url, const std::vector<std::string> &headers);
+
+using DownloadProgress = std::function<void(uint64_t downloaded, uint64_t total)>;
+// Streams `url` directly to `dest_path` using ~64KB RAM with redirect & cancel support.
+bool download_to_file(const std::string &url, const std::string &dest_path,
+		const std::vector<std::string> &headers, const std::atomic<bool> &cancel,
+		DownloadProgress on_progress, std::string &error);
 
 } // namespace http

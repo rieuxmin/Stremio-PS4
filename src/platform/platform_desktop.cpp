@@ -60,8 +60,11 @@ uint32_t button_for_word(const std::string &w) {
 	if (w == "back") return platform::BUTTON_BACK;
 	if (w == "l1") return platform::BUTTON_L1;
 	if (w == "r1") return platform::BUTTON_R1;
+	if (w == "l2") return platform::BUTTON_L2;
+	if (w == "r2") return platform::BUTTON_R2;
 	if (w == "triangle") return platform::BUTTON_TRIANGLE;
 	if (w == "square") return platform::BUTTON_SQUARE;
+	if (w == "options") return platform::BUTTON_OPTIONS;
 	return 0;
 }
 
@@ -257,8 +260,10 @@ bool poll(uint32_t &held) {
 	if (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_BACKSPACE]) held |= BUTTON_BACK;
 	if (k[SDL_SCANCODE_Q] || k[SDL_SCANCODE_PAGEUP]) held |= BUTTON_L1;
 	if (k[SDL_SCANCODE_E] || k[SDL_SCANCODE_PAGEDOWN]) held |= BUTTON_R1;
-	if (k[SDL_SCANCODE_T]) held |= BUTTON_TRIANGLE;
-	if (k[SDL_SCANCODE_F]) held |= BUTTON_SQUARE;
+	if (k[SDL_SCANCODE_LEFTBRACKET]) held |= BUTTON_L2;
+	if (k[SDL_SCANCODE_RIGHTBRACKET]) held |= BUTTON_R2;
+	if (k[SDL_SCANCODE_T] || k[SDL_SCANCODE_DELETE]) held |= BUTTON_TRIANGLE;
+	if (k[SDL_SCANCODE_F] || k[SDL_SCANCODE_X] || k[SDL_SCANCODE_I]) held |= BUTTON_SQUARE;
 	if (g_pad) {
 		auto b = [](SDL_GameControllerButton btn) { return SDL_GameControllerGetButton(g_pad, btn) != 0; };
 		if (b(SDL_CONTROLLER_BUTTON_DPAD_UP)) held |= BUTTON_UP;
@@ -270,6 +275,8 @@ bool poll(uint32_t &held) {
 		if (b(SDL_CONTROLLER_BUTTON_START)) held |= BUTTON_OPTIONS;
 		if (b(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) held |= BUTTON_L1;
 		if (b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) held |= BUTTON_R1;
+		if (SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000) held |= BUTTON_L2;
+		if (SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) held |= BUTTON_R2;
 		if (b(SDL_CONTROLLER_BUTTON_Y)) held |= BUTTON_TRIANGLE;
 		if (b(SDL_CONTROLLER_BUTTON_X)) held |= BUTTON_SQUARE;
 	}
@@ -379,6 +386,12 @@ std::string data_dir() {
 	return dir + "/";
 }
 
+std::string pkg_download_dir() {
+	const std::string dir = data_dir() + "pkg";
+	mkdir(dir.c_str(), 0700);
+	return dir + "/";
+}
+
 int64_t unix_time() {
 	return (int64_t)time(nullptr);
 }
@@ -405,6 +418,10 @@ bool write_file(const std::string &path, const std::string &data) {
 
 bool remove_file(const std::string &path) {
 	return ::remove(path.c_str()) == 0;
+}
+
+TextInputResult text_input(const std::string &, const std::string &, size_t, std::string &) {
+	return TextInputResult::UNAVAILABLE;
 }
 
 } // namespace platform
